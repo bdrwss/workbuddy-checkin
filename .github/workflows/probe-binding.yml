@@ -1,0 +1,75 @@
+name: 真机诊断（Electron 原生绑定）
+
+# 只排查一件事：WorkBuddy 的 Electron 运行时在 ELECTRON_RUN_AS_NODE 模式下，
+# 原生存储绑定 electron_browser_workbuddy_storage 到底能不能拿到。
+# 不登录、不解密真实数据、不签到。
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe-binding:
+    name: 探测原生存储绑定
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 下载并安装 WorkBuddy
+        run: |
+          URL="https://download.codebuddy.cn/workbuddy/saas/darwin-arm64/WorkBuddy-darwin-arm64-5.1.2.30975940-b9604175.dmg"
+          curl -fL --retry 3 -o /tmp/wb.dmg "$URL"
+          hdiutil attach /tmp/wb.dmg -nobrowse -quiet -mountpoint /tmp/m
+          cp -R "$(find /tmp/m -maxdepth 1 -name '*.app' | head -n 1)" /Applications/
+          hdiutil detach /tmp/m -quiet || true
+          xattr -dr com.apple.quarantine /Applications/WorkBuddy.app || true
+
+      - name: 方式 A：直接 -e（当前实现）
+        run: |
+          EXE=/Applications/WorkBuddy.app/Contents/MacOS/Electron
+          echo "--- A1: 纯 node 能力 ---"
+          ELECTRON_RUN_AS_NODE=1 "$EXE" -e "console.log('node', process.versions.node, 'electron', process.versions.electron)" 2>&1 | tail -n 5
+          echo "--- A2: 尝试 _linkedBinding ---"
+          ELECTRON_RUN_AS_NODE=1 "$EXE" -e "
+            try {
+              const s = process._linkedBinding('electron_browser_workbuddy_storage');
+              console.log('BINDING_OK', typeof s.loggerGet);
+            } catch (e) { console.log('BINDING_FAIL', e && e.message); }
+          " 2>&1 | tail -n 5
+          echo "--- A3: 列出可用的 workbuddy 相关 binding ---"
+          ELECTRON_RUN_AS_NODE=1 "$EXE" -e "
+            try {
+              const names = Object.keys(process.binding('natives')).filter(n => n.includes('workbuddy') || n.includes('buddy'));
+              console.log('NATIVES', JSON.stringify(names));
+            } catch (e) { console.log('NATIVES_FAIL', e && e.message); }
+          " 2>&1 | tail -n 5
+
+      - name: 方式 B：带上 app 路径启动
+        run: |
+          EXE=/Applications/WorkBuddy.app/Contents/MacOS/Electron
+          APP=/Applications/WorkBuddy.app
+          echo "--- B1: ELECTRON_RUN_AS_NODE + 指向 app ---"
+          ELECTRON_RUN_AS_NODE=1 "$EXE" "$APP/Contents/Resources/app.asar" -e "
+            try {
+              const s = process._linkedBinding('electron_browser_workbuddy_storage');
+              console.log('BINDING_OK', typeof s.loggerGet);
+            } catch (e) { console.log('BINDING_FAIL', e && e.message); }
+          " 2>&1 | tail -n 8
+
+      - name: 方式 C：检查 app.asar 里是否有该 binding 的引用
+        run: |
+          APP=/Applications/WorkBuddy.app
+          echo "--- app.asar.unpacked 内容 ---"
+          ls -la "$APP/Contents/Resources/app.asar.unpacked" 2>/dev/null || echo "（无 unpacked）"
+          find "$APP/Contents/Resources/app.asar.unpacked" -maxdepth 3 -type f 2>/dev/null | head -n 20
+          echo "--- Frameworks 下的原生模块 ---"
+          find "$APP/Contents/Frameworks" -maxdepth 2 -name "*.node" 2>/dev/null | head -n 20 || echo "（无 .node）"
+          echo "--- 搜索 workbuddy_storage 字符串 ---"
+          grep -c "electron_browser_workbuddy_storage" "$APP/Contents/Resources/app.asar" 2>/dev/null || echo "asar 中未直接匹配（可能是二进制/压缩）"
+
+      - name: 汇总
+        if: always()
+        run: |
+          echo "以上结果决定 Mac 版解密链路是否可行"
