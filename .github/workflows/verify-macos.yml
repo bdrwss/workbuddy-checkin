@@ -1,0 +1,114 @@
+name: 真机验证（装真实客户端，不登录）
+
+# 只在手动触发时运行：下载并安装真实 WorkBuddy 客户端，
+# 验证本工具的登录态路径探测、客户端运行时查找是否与真实安装布局一致。
+# 全程不登录、不签到、不触碰任何账号。
+
+on:
+  workflow_dispatch:
+    inputs:
+      client_version:
+        description: "WorkBuddy macOS 安装包版本（留空用默认 5.1.2）"
+        required: false
+        default: "5.1.2.30975940-b9604175"
+
+permissions:
+  contents: read
+
+jobs:
+  verify-macos:
+    name: macOS 真机验证（安装真实客户端）
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 下载 WorkBuddy macOS 安装包
+        env:
+          VER: ${{ inputs.client_version }}
+        run: |
+          URL="https://download.codebuddy.cn/workbuddy/saas/darwin-arm64/WorkBuddy-darwin-arm64-${VER}.dmg"
+          echo "下载：$URL"
+          curl -fL --retry 3 --retry-delay 5 -o /tmp/workbuddy.dmg "$URL"
+          ls -lh /tmp/workbuddy.dmg
+
+      - name: 挂载并安装到 /Applications
+        run: |
+          hdiutil attach /tmp/workbuddy.dmg -nobrowse -quiet -mountpoint /tmp/wbmount
+          echo "--- 安装包内容 ---"
+          ls -la /tmp/wbmount
+          APP=$(find /tmp/wbmount -maxdepth 1 -name "*.app" | head -n 1)
+          echo "找到 app: $APP"
+          if [ -z "$APP" ]; then echo "❌ 安装包里没有 .app"; exit 1; fi
+          cp -R "$APP" /Applications/
+          hdiutil detach /tmp/wbmount -quiet || true
+          echo "--- /Applications 下的 WorkBuddy ---"
+          ls -la /Applications | grep -i workbuddy || echo "（没看到 WorkBuddy）"
+
+      - name: 移除隔离属性并查看真实目录结构
+        run: |
+          APP=$(find /Applications -maxdepth 1 -name "WorkBuddy*.app" | head -n 1)
+          echo "APP=$APP"
+          xattr -dr com.apple.quarantine "$APP" || true
+          echo "--- Contents/MacOS ---"
+          ls -la "$APP/Contents/MacOS/"
+          echo "--- Contents/Resources（前 20 项）---"
+          ls -la "$APP/Contents/Resources/" | head -n 20
+          echo "--- 是否有 versions 目录 ---"
+          find "$APP" -maxdepth 3 -type d -name "versions" || echo "（无 versions 目录）"
+
+      - name: 用本工具的诊断命令探测真实环境
+        run: |
+          echo "=== 本工具 --diagnose 输出 ==="
+          python app.py --diagnose || true
+
+      - name: 核对探测结果
+        run: |
+          OUT=$(python app.py --diagnose 2>&1 || true)
+          echo "$OUT"
+          echo "=== 结论 ==="
+          if echo "$OUT" | grep -q "客户端程序"; then
+            # 判断「客户端程序」段下面是否真的列出了路径
+            RUNTIME=$(echo "$OUT" | sed -n '/客户端程序/,$p' | grep -E "^\s+/" | head -n 5)
+            if [ -n "$RUNTIME" ]; then
+              echo "✅ 找到了客户端运行时："
+              echo "$RUNTIME"
+            else
+              echo "⚠️ 没有探测到客户端运行时 —— 需要修正 _find_runtimes_mac()"
+              echo "真实 .app 路径："
+              find /Applications -maxdepth 1 -name "WorkBuddy*.app"
+            fi
+          fi
+          echo ""
+          echo "登录态候选位置（真实安装后应仍为未找到，因为没登录）："
+          echo "$OUT" | sed -n '/登录态候选位置/,/客户端程序/p'
+
+      - name: 保存探测报告
+        if: always()
+        run: |
+          {
+            echo "# WorkBuddy 真机探测报告"
+            echo ""
+            echo "## 系统"
+            sw_vers
+            uname -m
+            echo ""
+            echo "## .app 结构"
+            APP=$(find /Applications -maxdepth 1 -name "WorkBuddy*.app" | head -n 1)
+            echo "APP=$APP"
+            ls -la "$APP/Contents/MacOS/" 2>/dev/null || true
+            echo ""
+            echo "## 本工具探测结果"
+            python app.py --diagnose 2>&1 || true
+          } > probe-report.md
+          cat probe-report.md
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: macos-probe-report
+          path: probe-report.md
+          if-no-files-found: warn
