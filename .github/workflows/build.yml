@@ -14,6 +14,9 @@ jobs:
   build-macos:
     name: macOS 版（Universal，Intel + Apple Silicon）
     runs-on: macos-latest
+    env:
+      # 用 ASCII 名，避免 zip 内中文文件名在不同系统解压时乱码
+      APP_NAME: WorkBuddyCheckin
     steps:
       - uses: actions/checkout@v4
 
@@ -32,7 +35,7 @@ jobs:
       - name: 打包 .app
         run: |
           pyinstaller --noconfirm --clean --windowed \
-            --name "WorkBuddy签到助手" \
+            --name "$APP_NAME" \
             --target-arch universal2 \
             --icon app.icns \
             --add-data "wb_helper.js:." \
@@ -43,38 +46,43 @@ jobs:
             --osx-bundle-identifier "cn.workbuddy.checkin" \
             app.py
 
-      - name: 自检（确认 .app 能启动并识别环境）
+      - name: 设置中文显示名与架构自检
         run: |
-          APP="dist/WorkBuddy签到助手.app"
-          test -d "$APP" || (echo "❌ 没有生成 .app" && exit 1)
+          APP="dist/$APP_NAME.app"
+          test -d "$APP" || { echo "❌ 没有生成 .app"; exit 1; }
           echo "✅ .app 已生成"
-          ls -la "$APP/Contents/MacOS/"
-          # --diagnose 会打印环境信息；未登录客户端时签到失败属正常，不能让它导致 CI 失败
-          "$APP/Contents/MacOS/WorkBuddy签到助手" --diagnose || echo "（诊断命令返回非 0，通常是本机没装客户端，属正常）"
+          # 把 Finder 里显示的名字改成中文（Bundle 内部路径保持 ASCII）
+          /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName WorkBuddy签到助手" "$APP/Contents/Info.plist" \
+            || /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string WorkBuddy签到助手" "$APP/Contents/Info.plist"
+          echo "--- 架构检查（应为 x86_64 + arm64）---"
+          lipo -archs "$APP/Contents/MacOS/$APP_NAME"
+          echo "--- 诊断自检 ---"
+          "$APP/Contents/MacOS/$APP_NAME" --diagnose || echo "（本机未装客户端，返回非 0 属正常）"
 
       - name: 打包成 zip（保留可执行权限）
         run: |
           cd dist
-          # ditto 能完整保留 macOS 的权限、符号链接和扩展属性
-          ditto -c -k --sequesterRsrc --keepParent "WorkBuddy签到助手.app" "WorkBuddy签到助手-macOS.zip"
-          # 校验压缩包解压后仍可执行
+          ditto -c -k --sequesterRsrc --keepParent "$APP_NAME.app" "$APP_NAME-macOS.zip"
+          # 解压校验：主程序必须仍可执行
           rm -rf /tmp/verify && mkdir -p /tmp/verify
-          ditto -x -k "WorkBuddy签到助手-macOS.zip" /tmp/verify
-          test -x "/tmp/verify/WorkBuddy签到助手.app/Contents/MacOS/WorkBuddy签到助手" \
-            || (echo "❌ 解压后主程序不可执行" && exit 1)
-          echo "✅ 压缩包校验通过（解压后主程序可执行）"
+          ditto -x -k "$APP_NAME-macOS.zip" /tmp/verify
+          test -x "/tmp/verify/$APP_NAME.app/Contents/MacOS/$APP_NAME" \
+            || { echo "❌ 解压后主程序不可执行"; exit 1; }
+          echo "✅ 压缩包校验通过"
           ls -lh
 
       - uses: actions/upload-artifact@v4
         with:
           name: WorkBuddy-Checkin-macOS
-          path: dist/WorkBuddy签到助手-macOS.zip
+          path: dist/WorkBuddyCheckin-macOS.zip
           if-no-files-found: error
 
   # -------------------------------------------------------------- Windows --
   build-windows:
     name: Windows 版（单文件 EXE）
     runs-on: windows-latest
+    env:
+      EXE_NAME: WorkBuddyCheckin
     steps:
       - uses: actions/checkout@v4
 
@@ -88,30 +96,44 @@ jobs:
           pip install pyinstaller
 
       - name: 打包 EXE
-        run: python build.py
+        shell: pwsh
+        run: |
+          # CI 里用 ASCII 名，避免跨系统解压乱码
+          pyinstaller --noconfirm --clean --onefile --windowed `
+            --name "$env:EXE_NAME" `
+            --icon app.ico `
+            --add-data "wb_helper.js;." `
+            --add-data "app.ico;." `
+            --add-data "switch_on.png;." `
+            --add-data "switch_off.png;." `
+            --add-data "icon_ok.png;." `
+            --add-data "icon_warn.png;." `
+            --exclude-module numpy --exclude-module pandas `
+            --exclude-module matplotlib --exclude-module PIL --exclude-module scipy `
+            app.py
 
       - name: 自检（确认 EXE 能启动并识别环境）
         shell: pwsh
         run: |
-          $exe = "dist\WorkBuddy签到助手.exe"
+          $exe = "dist\$env:EXE_NAME.exe"
           if (-not (Test-Path $exe)) { Write-Error "❌ 没有生成 exe"; exit 1 }
-          $size = (Get-Item $exe).Length / 1MB
-          Write-Host ("✅ exe 已生成，{0:N1} MB" -f $size)
-          # --diagnose 打印环境信息；未登录客户端时返回非 0 属正常
+          Write-Host ("✅ exe 已生成，{0:N1} MB" -f ((Get-Item $exe).Length / 1MB))
           & $exe --diagnose
           Write-Host "（诊断返回非 0 通常是 CI 机器没装客户端，属正常）"
 
       - name: 打包成 zip
         shell: pwsh
         run: |
-          Compress-Archive -Path "dist\WorkBuddy签到助手.exe","学员使用说明.md" `
-            -DestinationPath "dist\WorkBuddy签到助手-Windows.zip" -Force
+          New-Item -ItemType Directory -Force -Path staging | Out-Null
+          Copy-Item "dist\$env:EXE_NAME.exe" "staging\WorkBuddyCheckin.exe"
+          Copy-Item "学员使用说明.md" "staging\README-zh.md"
+          Compress-Archive -Path "staging\*" -DestinationPath "dist\$env:EXE_NAME-Windows.zip" -Force
           Get-ChildItem dist
 
       - uses: actions/upload-artifact@v4
         with:
           name: WorkBuddy-Checkin-Windows
-          path: dist/WorkBuddy签到助手-Windows.zip
+          path: dist/WorkBuddyCheckin-Windows.zip
           if-no-files-found: error
 
   # --------------------------------------------------------------- Release --
@@ -128,13 +150,14 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           files: |
-            artifacts/WorkBuddy-Checkin-macOS/WorkBuddy签到助手-macOS.zip
-            artifacts/WorkBuddy-Checkin-Windows/WorkBuddy签到助手-Windows.zip
+            artifacts/WorkBuddy-Checkin-macOS/WorkBuddyCheckin-macOS.zip
+            artifacts/WorkBuddy-Checkin-Windows/WorkBuddyCheckin-Windows.zip
           body: |
             WorkBuddy 签到助手
 
-            - **macOS**：下载 `WorkBuddy签到助手-macOS.zip`，解压后把 .app 拖进「应用程序」。
-              首次打开若提示「无法验证开发者」，右键点 .app → 打开 → 再点「打开」。
-            - **Windows**：下载 `WorkBuddy签到助手-Windows.zip`，解压后双击 exe。
+            **macOS**：下载 `WorkBuddyCheckin-macOS.zip`，解压后把 app 拖进「应用程序」。
+            首次打开若提示「无法验证开发者」，在 app 上右键 → 打开 → 再点「打开」。
+
+            **Windows**：下载 `WorkBuddyCheckin-Windows.zip`，解压后双击 exe。
 
             使用前请先打开一次 WorkBuddy 并完成登录。
