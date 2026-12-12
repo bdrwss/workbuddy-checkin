@@ -43,10 +43,26 @@ jobs:
             --osx-bundle-identifier "cn.workbuddy.checkin" \
             app.py
 
+      - name: 自检（确认 .app 能启动并识别环境）
+        run: |
+          APP="dist/WorkBuddy签到助手.app"
+          test -d "$APP" || (echo "❌ 没有生成 .app" && exit 1)
+          echo "✅ .app 已生成"
+          ls -la "$APP/Contents/MacOS/"
+          # --diagnose 会打印环境信息；未登录客户端时签到失败属正常，不能让它导致 CI 失败
+          "$APP/Contents/MacOS/WorkBuddy签到助手" --diagnose || echo "（诊断命令返回非 0，通常是本机没装客户端，属正常）"
+
       - name: 打包成 zip（保留可执行权限）
         run: |
           cd dist
+          # ditto 能完整保留 macOS 的权限、符号链接和扩展属性
           ditto -c -k --sequesterRsrc --keepParent "WorkBuddy签到助手.app" "WorkBuddy签到助手-macOS.zip"
+          # 校验压缩包解压后仍可执行
+          rm -rf /tmp/verify && mkdir -p /tmp/verify
+          ditto -x -k "WorkBuddy签到助手-macOS.zip" /tmp/verify
+          test -x "/tmp/verify/WorkBuddy签到助手.app/Contents/MacOS/WorkBuddy签到助手" \
+            || (echo "❌ 解压后主程序不可执行" && exit 1)
+          echo "✅ 压缩包校验通过（解压后主程序可执行）"
           ls -lh
 
       - uses: actions/upload-artifact@v4
@@ -73,6 +89,17 @@ jobs:
 
       - name: 打包 EXE
         run: python build.py
+
+      - name: 自检（确认 EXE 能启动并识别环境）
+        shell: pwsh
+        run: |
+          $exe = "dist\WorkBuddy签到助手.exe"
+          if (-not (Test-Path $exe)) { Write-Error "❌ 没有生成 exe"; exit 1 }
+          $size = (Get-Item $exe).Length / 1MB
+          Write-Host ("✅ exe 已生成，{0:N1} MB" -f $size)
+          # --diagnose 打印环境信息；未登录客户端时返回非 0 属正常
+          & $exe --diagnose
+          Write-Host "（诊断返回非 0 通常是 CI 机器没装客户端，属正常）"
 
       - name: 打包成 zip
         shell: pwsh

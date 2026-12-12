@@ -131,7 +131,12 @@ _AUTH_CANDIDATES = [
     Path.home() / "Library" / "Application Support" / "WorkBuddy" / "Data" / "Public"
     / "auth" / "workbuddy-desktop.info",
 ]
-WB_AUTH = next((p for p in _AUTH_CANDIDATES if p.is_file()), _AUTH_CANDIDATES[0])
+def auth_file() -> Path | None:
+    """每次调用都重新探测，这样「先开程序、后登录客户端」也能读到。"""
+    for path in _AUTH_CANDIDATES:
+        if path.is_file():
+            return path
+    return None
 
 
 def auth_candidates() -> list[Path]:
@@ -310,11 +315,12 @@ def _find_runtimes_mac() -> list[Path]:
 # 会话 / 接口
 # --------------------------------------------------------------------------- #
 def read_session() -> Session:
-    if not WB_AUTH.is_file():
+    auth_path = auth_file()
+    if auth_path is None:
         raise CheckinError("本机没有找到 WorkBuddy 登录态",
                            hint="请先打开一次 WorkBuddy 并登录，之后本工具就能一直用这份登录态签到。")
     try:
-        with open(WB_AUTH, "r", encoding="utf-8") as handle:
+        with open(auth_path, "r", encoding="utf-8") as handle:
             info = json.load(handle)
     except (OSError, ValueError) as exc:
         raise CheckinError(f"读取登录态失败：{exc}", hint="客户端可能正在写入，稍后再试。") from exc
