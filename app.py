@@ -123,19 +123,56 @@ def _localappdata() -> Path:
     return Path.home() / "Library" / "Application Support"
 
 
-# 登录态文件候选位置：Windows 是 LOCALAPPDATA，macOS 是 ~/Library/Application Support
+# 登录态文件候选位置。
+# Windows：LOCALAPPDATA\CodeBuddyExtension\Data\Public\auth
+# macOS：WorkBuddy 是标准 Electron 应用（Bundle ID com.workbuddy.workbuddy），
+#        数据目录按 Electron 惯例在 ~/Library/Application Support/<产品名>/，
+#        这里把几种常见写法都列上，运行时逐个探测。
+_MAC_APP_SUPPORT = Path.home() / "Library" / "Application Support"
 _AUTH_CANDIDATES = [
+    # Windows
     _localappdata() / "CodeBuddyExtension" / "Data" / "Public" / "auth" / "workbuddy-desktop.info",
-    Path.home() / "Library" / "Application Support" / "CodeBuddyExtension" / "Data" / "Public"
-    / "auth" / "workbuddy-desktop.info",
-    Path.home() / "Library" / "Application Support" / "WorkBuddy" / "Data" / "Public"
-    / "auth" / "workbuddy-desktop.info",
+    # macOS：与 Windows 同构的目录
+    _MAC_APP_SUPPORT / "CodeBuddyExtension" / "Data" / "Public" / "auth" / "workbuddy-desktop.info",
+    # macOS：Electron 默认以产品名建目录
+    _MAC_APP_SUPPORT / "WorkBuddy" / "Data" / "Public" / "auth" / "workbuddy-desktop.info",
+    _MAC_APP_SUPPORT / "WorkBuddy" / "auth" / "workbuddy-desktop.info",
+    _MAC_APP_SUPPORT / "workbuddy" / "Data" / "Public" / "auth" / "workbuddy-desktop.info",
+    # macOS：按 Bundle ID 建目录
+    _MAC_APP_SUPPORT / "com.workbuddy.workbuddy" / "Data" / "Public" / "auth"
+    / "workbuddy-desktop.info",
+    _MAC_APP_SUPPORT / "com.workbuddy.workbuddy" / "auth" / "workbuddy-desktop.info",
 ]
+
+
+def _discover_auth_files() -> list[Path]:
+    """在 Application Support 下按目录名模糊找 workbuddy-desktop.info。
+
+    真实客户端的目录名可能随版本变化，硬编码容易失效，所以再兜一层模糊搜索。
+    """
+    if not IS_MAC or not _MAC_APP_SUPPORT.is_dir():
+        return []
+    found: list[Path] = []
+    try:
+        for entry in _MAC_APP_SUPPORT.iterdir():
+            name = entry.name.lower()
+            if "workbuddy" not in name and "codebuddy" not in name:
+                continue
+            for candidate in entry.rglob("workbuddy-desktop.info"):
+                if candidate.is_file():
+                    found.append(candidate)
+    except OSError:
+        pass
+    return found
+
+
 def auth_file() -> Path | None:
     """每次调用都重新探测，这样「先开程序、后登录客户端」也能读到。"""
     for path in _AUTH_CANDIDATES:
         if path.is_file():
             return path
+    for path in _discover_auth_files():
+        return path
     return None
 
 
@@ -288,27 +325,67 @@ def _find_runtimes_win() -> list[Path]:
 
 
 def _find_runtimes_mac() -> list[Path]:
-    """macOS 上客户端装在 /Applications 的 .app 包里，可执行文件在 Contents/MacOS。"""
-    roots = [
+    """macOS 上客户端是标准 Electron 应用（Bundle ID com.workbuddy.workbuddy）。
+
+    真机实测（macOS 26 / WorkBuddy 5.1.2）：
+      /Applications/WorkBuddy.app/Contents/MacOS/Electron   ← 唯一的 Mach-O 可执行文件
+      /Applications/WorkBuddy.app/Contents/Resources/app.asar
+    主程序名就是 Electron，没有 versions/ 目录。
+    Electron 程序支持 ELECTRON_RUN_AS_NODE=1 + -e 执行脚本，正好用来解密。
+    """
+    app_roots = [
         Path("/Applications/WorkBuddy.app"),
         Path.home() / "Applications" / "WorkBuddy.app",
         Path("/Applications/CodeBuddy.app"),
         Path.home() / "Applications" / "CodeBuddy.app",
+        Path("/Applications/WorkBuddy CN.app"),
     ]
-    exe_names = ("WorkBuddy-app", "WorkBuddy", "CodeBuddy")
+    # 再从 /Applications 里模糊找带 workbuddy / codebuddy 的 .app
+    for base in (Path("/Applications"), Path.home() / "Applications"):
+        if not base.is_dir():
+            continue
+        try:
+            for entry in base.iterdir():
+                name = entry.name.lower()
+                if entry.suffix == ".app" and ("workbuddy" in name or "codebuddy" in name):
+                    app_roots.append(entry)
+        except OSError:
+            pass
+
     found: list[Path] = []
     seen: set[str] = set()
-    for app in roots:
+    for app in app_roots:
         if not app.is_dir() or str(app) in seen:
             continue
         seen.add(str(app))
         macos = app / "Contents" / "MacOS"
         if not macos.is_dir():
             continue
-        found += _collect_versions(macos, exe_names)
-        # 也扫 .app 包根目录的 versions/（部分版本布局不同）
-        found += _collect_versions(app / "Contents" / "Resources", exe_names)
+        # 先按 Info.plist 里的 CFBundleExecutable 找，最准
+        exe_name = _mac_bundle_executable(app)
+        candidates = [exe_name] if exe_name else []
+        # 再兜常见的 Electron 入口名
+        candidates += ["Electron", "WorkBuddy-app", "WorkBuddy", "CodeBuddy"]
+        for name in dict.fromkeys(candidates):
+            path = macos / name
+            if path.is_file():
+                found.append(path)
+                break
     return found
+
+
+def _mac_bundle_executable(app: Path) -> str:
+    """读 .app/Contents/Info.plist 的 CFBundleExecutable（用 plistlib，标准库）。"""
+    import plistlib
+    plist = app / "Contents" / "Info.plist"
+    if not plist.is_file():
+        return ""
+    try:
+        with open(plist, "rb") as handle:
+            data = plistlib.load(handle)
+        return str(data.get("CFBundleExecutable") or "")
+    except Exception:  # noqa: BLE001
+        return ""
 
 
 # --------------------------------------------------------------------------- #

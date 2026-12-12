@@ -77,6 +77,36 @@ jobs:
           echo "=== 本工具 --diagnose 输出 ==="
           python app.py --diagnose 2>&1 | tee diagnose.txt || true
 
+      - name: 验证运行时探测结果（必须找到 Electron）
+        run: |
+          OUT=$(python app.py --diagnose 2>&1 || true)
+          RUNTIME=$(echo "$OUT" | sed -n '/客户端程序/,/签到状态/p' | grep -E "^\s+/" | head -n 3)
+          echo "探测到的运行时："
+          echo "${RUNTIME:-（无）}"
+          if [ -z "$RUNTIME" ]; then
+            echo "❌ 没有探测到客户端运行时，_find_runtimes_mac() 仍需修正"
+            echo "真实可执行文件："
+            find /Applications/WorkBuddy.app/Contents/MacOS -type f -perm -111
+            exit 1
+          fi
+          if ! echo "$RUNTIME" | grep -q "Electron"; then
+            echo "⚠️ 探测到的不是预期的 Electron 入口：$RUNTIME"
+          fi
+          echo "✅ 运行时探测正确"
+
+      - name: 验证 Electron 运行时能执行解密脚本
+        run: |
+          EXE=$(find /Applications/WorkBuddy.app/Contents/MacOS -maxdepth 1 -type f -perm -111 | head -n 1)
+          echo "使用：$EXE"
+          # 用 probe 操作确认运行时可用、原生存储绑定存在（不解密任何真实数据）
+          echo '{"version":1,"operation":"probe"}' | \
+            ELECTRON_RUN_AS_NODE=1 "$EXE" -e "$(cat wb_helper.js)" 2>&1 | tee helper-probe.txt
+          if grep -q '"ok":true' helper-probe.txt; then
+            echo "✅ Electron 运行时可用，原生存储绑定存在"
+          else
+            echo "⚠️ probe 未返回 ok:true —— 解密链路可能不可用（CI 机器可能无登录态，属可接受）"
+          fi
+
       - name: 保存探测报告
         if: always()
         run: |
