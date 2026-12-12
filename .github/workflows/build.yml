@@ -46,16 +46,29 @@ jobs:
             --osx-bundle-identifier "cn.workbuddy.checkin" \
             app.py
 
-      - name: 设置中文显示名与架构自检
+      - name: 设置中文显示名、最低系统版本与架构自检
         run: |
           APP="dist/$APP_NAME.app"
+          PLIST="$APP/Contents/Info.plist"
           test -d "$APP" || { echo "❌ 没有生成 .app"; exit 1; }
           echo "✅ .app 已生成"
-          # 把 Finder 里显示的名字改成中文（Bundle 内部路径保持 ASCII）
-          /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName WorkBuddy签到助手" "$APP/Contents/Info.plist" \
-            || /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string WorkBuddy签到助手" "$APP/Contents/Info.plist"
+
+          # Finder 里显示中文名（Bundle 内部路径保持 ASCII，避免跨系统乱码）
+          /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName WorkBuddy签到助手" "$PLIST" \
+            || /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string WorkBuddy签到助手" "$PLIST"
+
+          # 关键：macos-latest 已是 macOS 26，若不改最低版本，
+          # 学员的旧系统（实测有 macOS 12.7.6）会提示「需要更新版本」而打不开。
+          /usr/libexec/PlistBuddy -c "Set :LSMinimumSystemVersion 11.0" "$PLIST" \
+            || /usr/libexec/PlistBuddy -c "Add :LSMinimumSystemVersion string 11.0" "$PLIST"
+          echo "LSMinimumSystemVersion = $(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$PLIST")"
+
           echo "--- 架构检查（应为 x86_64 + arm64）---"
           lipo -archs "$APP/Contents/MacOS/$APP_NAME"
+
+          echo "--- 检查二进制实际要求的最低系统版本 ---"
+          otool -l "$APP/Contents/MacOS/$APP_NAME" 2>/dev/null | grep -A3 LC_BUILD_VERSION | grep -E "minos|sdk" || true
+
           echo "--- 诊断自检 ---"
           "$APP/Contents/MacOS/$APP_NAME" --diagnose || echo "（本机未装客户端，返回非 0 属正常）"
 

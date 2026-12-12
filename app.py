@@ -124,12 +124,11 @@ def _localappdata() -> Path:
 
 
 # 登录态文件候选位置（已知写法，命中即用，最快）。
-# Windows：LOCALAPPDATA\CodeBuddyExtension\Data\Public\auth
-# macOS（2026-12 用户实机确认，~/Library/Application Support 下有三个目录）：
-#   CodeBuddyExtension/         ← 与 Windows 同名
-#   WorkBuddy/                  ← 权限 drwx------（仅本人可读）
-#   com.tencent.workbuddy.mac/  ← Bundle ID 形式
-# 命中不了再走全盘模糊搜索兜底。
+# Windows：%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth\workbuddy-desktop.info
+# macOS（2026-12-12 用户实机确认，macOS 12.7.6 / Intel）：
+#   ~/Library/Application Support/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info
+#   路径结构与 Windows 完全一致，只是根目录不同。
+#   另外两个目录实测无用：WorkBuddy/ 是空的，com.tencent.workbuddy.mac/ 只有 TSS 临时文件。
 _MAC_APP_SUPPORT = Path.home() / "Library" / "Application Support"
 _MAC_BUDDY_ROOTS = (
     _MAC_APP_SUPPORT / "CodeBuddyExtension",
@@ -519,6 +518,112 @@ def _mac_bundle_executable(app: Path) -> str:
 # --------------------------------------------------------------------------- #
 # 会话 / 接口
 # --------------------------------------------------------------------------- #
+# refresh_token 兜底方案
+# ----------------------
+# 背景：新版客户端把 accessToken 存成 AES-256-GCM 信封，解钥只在客户端进程里。
+# Windows 上可以借客户端的 Electron 运行时解开；但 macOS 版客户端**不存在**
+# 那个原生绑定（electron_browser_workbuddy_storage），借运行时行不通。
+#
+# 参考 onlyveyou/wb-checkin 的做法：既然 refreshToken 常常是明文，
+# 就直接用官方接口换一个新的 accessToken：
+#     POST /v2/plugin/auth/token/refresh   header: X-Refresh-Token
+# 这样完全不依赖 Electron 原生绑定，Windows / macOS 通用。
+_REFRESH_ENDPOINT = "/v2/plugin/auth/token/refresh"
+_ALLOWED_HOSTS = ("www.codebuddy.cn", "www.workbuddy.cn", "www.workbuddy.ai")
+_REFRESH_CACHE_FILE = STATE_DIR / "refresh_cache.json"
+
+
+def _plain(value: Any) -> str:
+    """取字符串凭据；信封对象一律视为不可用。"""
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return ""
+
+
+def _refresh_token_from_info(info: dict, auth: dict) -> tuple[str, str] | None:
+    """用 refreshToken 换新 accessToken。成功返回 (accessToken, refreshToken)。"""
+    refresh = _plain(auth.get("refreshToken")) or _plain(auth.get("refresh_token"))
+    if not refresh:
+        # 也看看有没有缓存的 refreshToken（上次刷新拿到的）
+        cached = _load_refresh_cache()
+        refresh = cached.get("refresh_token", "")
+        if not refresh:
+            return None
+
+    domain = str(auth.get("domain") or "www.workbuddy.cn").strip()
+    if domain not in _ALLOWED_HOSTS:
+        domain = "www.workbuddy.cn"
+
+    account = info.get("account") or {}
+    headers = {
+        "X-Refresh-Token": refresh,
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "User-Agent": UA,
+    }
+    uid = _plain(account.get("uid"))
+    if uid:
+        headers["X-User-Id"] = uid
+    headers["X-Domain"] = domain
+
+    req = urllib.request.Request("https://" + domain + _REFRESH_ENDPOINT,
+                                 data=b"{}", headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as response:
+            payload = json.loads(response.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as exc:
+        # 401/403 说明 refreshToken 也过期了，交给上层给出「重新登录」提示
+        return None
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        return None
+
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(data, dict):
+        return None
+    access = _plain(data.get("accessToken")) or _plain(data.get("access_token"))
+    new_refresh = (_plain(data.get("refreshToken")) or _plain(data.get("refresh_token"))
+                   or refresh)
+    if not access:
+        return None
+    return access, new_refresh
+
+
+def _load_refresh_cache() -> dict:
+    try:
+        if _REFRESH_CACHE_FILE.is_file():
+            data = json.loads(_REFRESH_CACHE_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def _remember_refresh_token(info: dict, refresh_token: str) -> None:
+    """把刷新得到的 refreshToken 记到临时目录，避免下次还得重新读客户端。
+
+    只存 refreshToken（不含 accessToken），写在系统临时目录，不落程序目录。
+    """
+    if not refresh_token:
+        return
+    try:
+        account = info.get("account") or {}
+        auth = info.get("auth") or {}
+        _REFRESH_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        _REFRESH_CACHE_FILE.write_text(json.dumps({
+            "refresh_token": refresh_token,
+            "uid": str(account.get("uid") or ""),
+            "domain": str(auth.get("domain") or "www.workbuddy.cn"),
+            "at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        }, ensure_ascii=False), encoding="utf-8")
+        try:
+            os.chmod(_REFRESH_CACHE_FILE, 0o600)
+        except OSError:
+            pass
+    except OSError:
+        pass
+
+
 def read_session() -> Session:
     auth_path = auth_file()
     if auth_path is None:
@@ -564,15 +669,23 @@ def read_session() -> Session:
             reason = str(reply.get("reason") or "") if isinstance(reply, dict) else ""
             if reason and not first_error:
                 first_error = reason
+
+        # 解密失败时走 refresh_token 兜底（见 refresh_access_token 说明）。
+        # macOS 上 Electron 原生绑定不存在，这条路是唯一可行的方案。
         if not token:
-            hints = {
-                "RUNTIME_UNAVAILABLE": "客户端版本不提供解密接口，请把 WorkBuddy 更新到最新版。",
-                "KEY_MISMATCH": "登录态与客户端版本不匹配，打开一次 WorkBuddy 重新写入登录态。",
-                "DECRYPT_FAILED": "登录态已损坏，在客户端里退出登录再登录一次。",
-                "UNSUPPORTED_ENVELOPE": "客户端更换了加密格式，需要更新本工具。",
-            }
-            raise CheckinError(first_error or "凭据解密失败",
-                               hint=hints.get(first_error, "打开一次 WorkBuddy 确认能正常登录。"))
+            refresh = _refresh_token_from_info(info, auth)
+            if refresh:
+                token, new_refresh = refresh
+                _remember_refresh_token(info, new_refresh)
+            else:
+                hints = {
+                    "RUNTIME_UNAVAILABLE": "当前系统上客户端不提供解密接口；若已登录，可尝试更新本工具。",
+                    "KEY_MISMATCH": "登录态与客户端版本不匹配，打开一次 WorkBuddy 重新写入登录态。",
+                    "DECRYPT_FAILED": "登录态已损坏，在客户端里退出登录再登录一次。",
+                    "UNSUPPORTED_ENVELOPE": "客户端更换了加密格式，需要更新本工具。",
+                }
+                raise CheckinError(first_error or "凭据解密失败",
+                                   hint=hints.get(first_error, "打开一次 WorkBuddy 确认能正常登录。"))
     else:
         raise CheckinError("登录态格式无法识别", hint="请打开一次 WorkBuddy 重新登录。")
 
@@ -587,7 +700,7 @@ def read_session() -> Session:
                    domain=str(auth.get("domain") or "www.workbuddy.cn"), expires=expires)
 
 
-def _post(session: Session, path: str) -> tuple[int, dict, str]:
+def _raw_post(session: Session, path: str) -> tuple[int, dict, str]:
     headers = {
         "Authorization": "Bearer " + session.token,
         "X-User-Id": session.uid,
@@ -613,6 +726,51 @@ def _post(session: Session, path: str) -> tuple[int, dict, str]:
     except ValueError:
         data = {}
     return status, (data if isinstance(data, dict) else {}), text
+
+
+def _post(session: Session, path: str) -> tuple[int, dict, str]:
+    """POST 到官方接口；遇到 401 时用 refreshToken 换新 token 重试一次。"""
+    status, data, text = _raw_post(session, path)
+    if status not in (401, 403):
+        return status, data, text
+
+    refreshed = _refresh_with_cached(session)
+    if not refreshed:
+        return status, data, text
+    session.token = refreshed
+    return _raw_post(session, path)
+
+
+def _refresh_with_cached(session: Session) -> str:
+    """用缓存的 refreshToken 刷新 accessToken，返回新 token（失败返回空串）。"""
+    cached = _load_refresh_cache()
+    refresh = cached.get("refresh_token", "")
+    if not refresh:
+        return ""
+    headers = {
+        "X-Refresh-Token": refresh,
+        "X-User-Id": session.uid,
+        "X-Domain": session.domain,
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "User-Agent": UA,
+    }
+    req = urllib.request.Request("https://" + session.domain + _REFRESH_ENDPOINT,
+                                 data=b"{}", headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as response:
+            payload = json.loads(response.read().decode("utf-8", "replace"))
+    except Exception:  # noqa: BLE001
+        return ""
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(data, dict):
+        return ""
+    access = _plain(data.get("accessToken")) or _plain(data.get("access_token"))
+    new_refresh = (_plain(data.get("refreshToken"))
+                   or _plain(data.get("refresh_token")) or refresh)
+    if access:
+        _remember_refresh_token({}, new_refresh)
+    return access
 
 
 def _int_of(data: dict, *keys: str) -> int | None:
