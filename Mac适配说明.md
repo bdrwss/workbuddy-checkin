@@ -1,40 +1,66 @@
-# Mac 适配说明与当前限制
+﻿# Mac 适配说明与当前限制
 
 本文记录用 GitHub Actions 真机验证后得到的**事实结论**，以及 Mac 版当前的真实状态。
 
 ---
 
-## 零、最新进展：已改为全盘自动扫描
+## 零、最新进展：已确认真实目录名，改为全盘自动扫描
 
-**不需要同学手动跑任何命令了。** 程序会自己遍历以下目录找登录态：
+### 用户实机确认的 macOS 目录结构
 
-- macOS：`~/Library/Application Support`、`~/Library/Preferences`、`~/Library/Caches`、`~/.config`
-- Windows：`%LOCALAPPDATA%`、`%APPDATA%`、`~/.workbuddy`
+`~/Library/Application Support/` 下有三个相关目录（**2026-12-12 用户 Mac 实测**）：
 
-匹配规则（不写死文件名，客户端换名字也能自适应）：
+```
+drwxr-xr-x  3  CodeBuddyExtension          ← 与 Windows 同名
+drwx------  2  WorkBuddy                   ← 权限仅本人可读
+drwxr-xr-x  5  com.tencent.workbuddy.mac   ← Bundle ID 形式
+```
 
-- 路径里带 `workbuddy` / `codebuddy`
-- 文件名以 `workbuddy-desktop.info` / `desktop.info` / `auth.json` / `session.enc` 结尾
+> 之前我猜的 `com.workbuddy.workbuddy` 是**错的**，已按实测修正。
 
-**性能处理**：扫描一次约 1.7 秒，结果缓存 30 秒；**已知路径命中时完全跳过扫描（0 毫秒）**，不影响日常签到速度。
+### 程序现在的自动探测
 
-诊断输出已改成分三段，直接列出命中的文件与大小：
+**不需要同学手动跑任何命令。** 程序会：
+
+1. 先按「三个真实目录 × 5 种相对路径」逐个查（命中即用，0 毫秒）
+2. 查不到再全盘模糊扫描（`Application Support` / `Preferences` / `Caches` / `.config`）
+3. 匹配规则：路径带 `workbuddy` / `codebuddy` / `tencent`，且文件名像凭据（`desktop.info` / `auth.json` / `session.enc`）
+
+**性能**：扫描约 1.7 秒，结果缓存 30 秒；已知路径命中时**完全跳过扫描（0 毫秒）**。
+
+### 诊断输出（新增目录清单）
+
+诊断现在会**直接列出三个目录里实际有哪些文件**，这样即使登录态文件名和我们预期不同，也能一眼看出来：
 
 ```
 === 登录态探测 ===
 已知候选位置：
-  [已找到] /Users/xxx/Library/Application Support/.../workbuddy-desktop.info
+  [已找到] /Users/xxx/Library/Application Support/WorkBuddy/Data/Public/auth/workbuddy-desktop.info
 模糊搜索结果：
   [命中] /Users/xxx/Library/Application Support/.../workbuddy-desktop.info  (11903 字节)
 
-=== 客户端程序 ===
-  /Applications/WorkBuddy.app/Contents/MacOS/Electron
-
-=== 签到状态 ===
-今日已签 · 本次已领 +100 积分，明天再来。
+=== 客户端数据目录内容 ===
+/Users/xxx/Library/Application Support/CodeBuddyExtension/
+    Data/Public/auth/workbuddy-desktop.info  (11903 字节)
+/Users/xxx/Library/Application Support/WorkBuddy/
+    （空目录，或没有读取权限）
+/Users/xxx/Library/Application Support/com.tencent.workbuddy.mac/
+    Local Storage/leveldb/000003.log  (20480 字节)
+    ...
 ```
 
-CI 中已加「造一个模拟登录态文件，确认能被扫到」的测试，确保扫描逻辑在 macOS 上真实有效。
+### CI 验证结果
+
+在苹果机器上按三个真实目录名各造一个模拟登录态文件，逐个断言：
+
+```
+✅ 发现 CodeBuddyExtension
+✅ 发现 WorkBuddy
+✅ 发现 com.tencent.workbuddy.mac
+✅ 目录清单输出正常
+```
+
+（含 `chmod 700` 还原 `WorkBuddy` 的真实权限，确认不影响读取。）
 
 ---
 
