@@ -971,8 +971,23 @@ class App:
 # --------------------------------------------------------------------------- #
 # 入口
 # --------------------------------------------------------------------------- #
+def _setup_console() -> None:
+    """windowed 打包版没有控制台，stdout 可能是 None 或 GBK 编码，统一兜住。"""
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")
+    # 重定向到文件/管道时用 UTF-8，避免中文与 ✓ 在 GBK 下抛 UnicodeEncodeError
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def diagnose() -> None:
     """打印本机环境诊断，方便同学把结果发回来定位问题。不联网、不签到。"""
+    _setup_console()
     print(f"WorkBuddy 签到助手 v{VERSION} · 诊断信息")
     print(f"系统：{sys.platform}（{'Windows' if IS_WIN else 'macOS' if IS_MAC else '其他'}）")
     print(f"Python：{sys.version.split()[0]}")
@@ -982,7 +997,7 @@ def diagnose() -> None:
     print(f"运行时数据：{RUNTIME_DIR}")
     print("\n登录态候选位置：")
     for path in auth_candidates():
-        print(f"  {'✓' if path.is_file() else '·'} {path}")
+        print(f"  {'[已找到]' if path.is_file() else '[未找到]'} {path}")
     print("\n客户端程序（可执行运行时）：")
     runtimes = find_runtimes()
     if not runtimes:
@@ -1006,6 +1021,7 @@ def main() -> None:
         diagnose()
         return
     if "--dry" in args:
+        _setup_console()
         r = checkin(dry_run=True)
         print(f"{r.at}：{r.message}")
         return
