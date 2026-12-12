@@ -4,6 +4,40 @@
 
 ---
 
+## 零、最新进展：已改为全盘自动扫描
+
+**不需要同学手动跑任何命令了。** 程序会自己遍历以下目录找登录态：
+
+- macOS：`~/Library/Application Support`、`~/Library/Preferences`、`~/Library/Caches`、`~/.config`
+- Windows：`%LOCALAPPDATA%`、`%APPDATA%`、`~/.workbuddy`
+
+匹配规则（不写死文件名，客户端换名字也能自适应）：
+
+- 路径里带 `workbuddy` / `codebuddy`
+- 文件名以 `workbuddy-desktop.info` / `desktop.info` / `auth.json` / `session.enc` 结尾
+
+**性能处理**：扫描一次约 1.7 秒，结果缓存 30 秒；**已知路径命中时完全跳过扫描（0 毫秒）**，不影响日常签到速度。
+
+诊断输出已改成分三段，直接列出命中的文件与大小：
+
+```
+=== 登录态探测 ===
+已知候选位置：
+  [已找到] /Users/xxx/Library/Application Support/.../workbuddy-desktop.info
+模糊搜索结果：
+  [命中] /Users/xxx/Library/Application Support/.../workbuddy-desktop.info  (11903 字节)
+
+=== 客户端程序 ===
+  /Applications/WorkBuddy.app/Contents/MacOS/Electron
+
+=== 签到状态 ===
+今日已签 · 本次已领 +100 积分，明天再来。
+```
+
+CI 中已加「造一个模拟登录态文件，确认能被扫到」的测试，确保扫描逻辑在 macOS 上真实有效。
+
+---
+
 ## 一、真机验证做了什么
 
 新增 `.github/workflows/verify-macos.yml`，手动触发后会在**苹果官方机器**（macOS 26 / arm64）上：
@@ -66,24 +100,24 @@ process._linkedBinding('electron_browser_workbuddy_storage')
 
 ## 四、要真正支持 Mac，需要什么
 
-需要先搞清楚 Mac 版 WorkBuddy 把登录态存在哪里、怎么加密。有两条路：
-
-### 路线 A：抓真实登录后的文件（最可靠）
-
-在任意一台装了 WorkBuddy 并登录过的 Mac 上，执行：
+程序现在会自动扫描并报告找到的文件。所以只需要**让同学在 Mac 上跑一次诊断**，把输出发回来即可：
 
 ```bash
-ls -la ~/Library/Application\ Support/ | grep -i -E "workbuddy|codebuddy"
-find ~/Library/Application\ Support -iname "*workbuddy*" -maxdepth 4 2>/dev/null
+/Applications/WorkBuddyCheckin.app/Contents/MacOS/WorkBuddyCheckin --diagnose
 ```
 
-把输出发回来，我据此定位登录态文件，再分析其加密方式。
+把「登录态探测」和「客户端程序」两段发回来。**只含路径，不含密码或令牌。**
 
-> 不需要发文件内容，只需要**路径和文件名**，避免泄露凭据。
+拿到真实路径后，需要判断两件事：
 
-### 路线 B：分析 app.asar 里的登录实现
+1. **文件格式是否与 Windows 一致**（是不是 `$wbEncrypted` 信封 + AES-256-GCM）
+2. **如果不是，Mac 版用什么方式解密**
 
-在 Mac 上执行：
+⚠️ 注意：前面的真机验证已确认 **Mac 客户端没有 Windows 版依赖的 `electron_browser_workbuddy_storage` 原生绑定**。所以即使找到文件，解密方案也很可能需要重写，不能保证一次成功。
+
+### 备选路线：分析 app.asar 里的登录实现
+
+如果自动扫描扫不到（说明存储方式完全不同），在 Mac 上执行：
 
 ```bash
 cd /tmp
