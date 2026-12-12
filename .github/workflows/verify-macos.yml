@@ -80,12 +80,11 @@ jobs:
       - name: 验证运行时探测结果（必须找到 Electron）
         run: |
           OUT=$(python app.py --diagnose 2>&1 || true)
-          RUNTIME=$(echo "$OUT" | sed -n '/客户端程序/,/签到状态/p' | grep -E "^\s+/" | head -n 3)
+          RUNTIME=$(echo "$OUT" | sed -n '/=== 客户端程序 ===/,/=== 签到状态 ===/p' | grep -E "^\s+/" | head -n 3)
           echo "探测到的运行时："
           echo "${RUNTIME:-（无）}"
           if [ -z "$RUNTIME" ]; then
             echo "❌ 没有探测到客户端运行时，_find_runtimes_mac() 仍需修正"
-            echo "真实可执行文件："
             find /Applications/WorkBuddy.app/Contents/MacOS -type f -perm -111
             exit 1
           fi
@@ -93,6 +92,33 @@ jobs:
             echo "⚠️ 探测到的不是预期的 Electron 入口：$RUNTIME"
           fi
           echo "✅ 运行时探测正确"
+
+      - name: 验证模糊扫描逻辑（macOS 上不崩溃、耗时可接受）
+        run: |
+          OUT=$(python app.py --diagnose 2>&1 || true)
+          echo "--- 扫描段输出 ---"
+          echo "$OUT" | sed -n '/=== 登录态探测 ===/,/=== 客户端程序 ===/p'
+          if ! echo "$OUT" | grep -q "模糊搜索结果"; then
+            echo "❌ 诊断输出缺少模糊扫描段落"
+            exit 1
+          fi
+          echo "✅ 模糊扫描在 macOS 上执行正常"
+
+      - name: 验证模拟登录态能被扫描到
+        run: |
+          # 造一个假的登录态文件，验证模糊扫描能否发现（不涉及真实账号）
+          FAKE_DIR="$HOME/Library/Application Support/WorkBuddy/Data/Public/auth"
+          mkdir -p "$FAKE_DIR"
+          echo '{"auth":{"accessToken":"fake"},"account":{"uid":"test"}}' > "$FAKE_DIR/workbuddy-desktop.info"
+          OUT=$(python app.py --diagnose 2>&1 || true)
+          if echo "$OUT" | grep -q "WorkBuddy/Data/Public/auth/workbuddy-desktop.info"; then
+            echo "✅ 模糊扫描成功发现模拟登录态文件"
+          else
+            echo "❌ 模糊扫描没能发现模拟文件，扫描逻辑有问题"
+            echo "$OUT"
+            exit 1
+          fi
+          rm -rf "$HOME/Library/Application Support/WorkBuddy"
 
       - name: 验证 Electron 运行时能执行解密脚本
         run: |

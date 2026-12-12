@@ -123,11 +123,10 @@ def _localappdata() -> Path:
     return Path.home() / "Library" / "Application Support"
 
 
-# 登录态文件候选位置。
+# 登录态文件候选位置（已知写法，命中即用，最快）。
 # Windows：LOCALAPPDATA\CodeBuddyExtension\Data\Public\auth
 # macOS：WorkBuddy 是标准 Electron 应用（Bundle ID com.workbuddy.workbuddy），
-#        数据目录按 Electron 惯例在 ~/Library/Application Support/<产品名>/，
-#        这里把几种常见写法都列上，运行时逐个探测。
+#        真实数据目录尚未确认，先列常见写法，命中不了再走全盘模糊搜索。
 _MAC_APP_SUPPORT = Path.home() / "Library" / "Application Support"
 _AUTH_CANDIDATES = [
     # Windows
@@ -144,26 +143,87 @@ _AUTH_CANDIDATES = [
     _MAC_APP_SUPPORT / "com.workbuddy.workbuddy" / "auth" / "workbuddy-desktop.info",
 ]
 
+# 认定为「登录态文件」的特征：文件名或所在路径带这些关键词
+_AUTH_NAME_HINTS = ("workbuddy", "codebuddy", "buddy")
+_AUTH_FILE_HINTS = ("workbuddy-desktop.info", "desktop.info", "auth.json", "session.enc")
+# 扫描时跳过的目录（体积大、无关）
+_SKIP_DIRS = {"node_modules", "Cache", "Code Cache", "GPUCache", "CachedData",
+              "CachedExtensionVSIXs", "logs", "Crashpad", "blob_storage", "Local Storage"}
 
-def _discover_auth_files() -> list[Path]:
-    """在 Application Support 下按目录名模糊找 workbuddy-desktop.info。
 
-    真实客户端的目录名可能随版本变化，硬编码容易失效，所以再兜一层模糊搜索。
+def _scan_root() -> list[Path]:
+    """可能存放客户端数据的根目录，按优先级排列。"""
+    home = Path.home()
+    if IS_MAC:
+        return [
+            home / "Library" / "Application Support",
+            home / "Library" / "Preferences",
+            home / "Library" / "Caches",
+            home / ".config",
+        ]
+    if IS_WIN:
+        return [
+            _localappdata(),
+            Path(os.environ.get("APPDATA", home / "AppData" / "Roaming")),
+            home / ".workbuddy",
+        ]
+    return [home / ".config", home / ".local" / "share"]
+
+
+_AUTH_SCAN_CACHE: dict[str, Any] = {"at": 0.0, "paths": []}
+_SCAN_TTL = 30.0  # 模糊扫描较慢，30 秒内复用结果
+
+
+def _discover_auth_files(max_depth: int = 5, force: bool = False) -> list[Path]:
+    """在客户端数据目录里模糊搜索登录态文件。
+
+    不写死文件名：只要路径里带 workbuddy / codebuddy，且文件名像凭据
+    （desktop.info / auth.json / session.enc 等），就收进候选。
+    这样客户端换目录名或文件名也能自适应。
+
+    扫描一次可能要几秒，所以结果缓存 30 秒；诊断时用 force=True 强制刷新。
     """
-    if not IS_MAC or not _MAC_APP_SUPPORT.is_dir():
-        return []
+    now = time.monotonic()
+    if not force and _AUTH_SCAN_CACHE["paths"] and now - _AUTH_SCAN_CACHE["at"] < _SCAN_TTL:
+        return list(_AUTH_SCAN_CACHE["paths"])
+
     found: list[Path] = []
-    try:
-        for entry in _MAC_APP_SUPPORT.iterdir():
-            name = entry.name.lower()
-            if "workbuddy" not in name and "codebuddy" not in name:
-                continue
-            for candidate in entry.rglob("workbuddy-desktop.info"):
-                if candidate.is_file():
-                    found.append(candidate)
-    except OSError:
-        pass
-    return found
+    seen: set[str] = set()
+    for root in _scan_root():
+        if not root.is_dir():
+            continue
+        base_depth = len(root.parts)
+        try:
+            for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+                current = Path(dirpath)
+                depth = len(current.parts) - base_depth
+                if depth >= max_depth:
+                    dirnames[:] = []
+                    continue
+                # 剪枝：跳过无关的大目录
+                dirnames[:] = [d for d in dirnames
+                               if d not in _SKIP_DIRS and not d.startswith(".")]
+                low_path = str(current).lower()
+                in_buddy_dir = any(h in low_path for h in _AUTH_NAME_HINTS)
+                for name in filenames:
+                    low = name.lower()
+                    looks_like_auth = any(low.endswith(h) for h in _AUTH_FILE_HINTS)
+                    if not looks_like_auth:
+                        continue
+                    if not (in_buddy_dir or any(h in low for h in _AUTH_NAME_HINTS)):
+                        continue
+                    path = current / name
+                    key = str(path)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    found.append(path)
+        except OSError:
+            continue
+
+    _AUTH_SCAN_CACHE["at"] = now
+    _AUTH_SCAN_CACHE["paths"] = found
+    return list(found)
 
 
 def auth_file() -> Path | None:
@@ -172,13 +232,21 @@ def auth_file() -> Path | None:
         if path.is_file():
             return path
     for path in _discover_auth_files():
-        return path
+        if path.is_file():
+            return path
     return None
 
 
 def auth_candidates() -> list[Path]:
-    """所有可能的登录态位置，用于报错时给出提示。"""
+    """已知的候选位置（报错时列出）。"""
     return list(dict.fromkeys(_AUTH_CANDIDATES))
+
+
+def scan_report(force: bool = True) -> dict:
+    """完整扫描报告：已知候选 + 模糊搜索命中，供诊断与界面提示使用。"""
+    known = [(p, p.is_file()) for p in auth_candidates()]
+    discovered = [p for p in _discover_auth_files(force=force) if p.is_file()]
+    return {"known": known, "discovered": discovered}
 
 
 def _clean_env() -> dict[str, str]:
@@ -394,8 +462,13 @@ def _mac_bundle_executable(app: Path) -> str:
 def read_session() -> Session:
     auth_path = auth_file()
     if auth_path is None:
-        raise CheckinError("本机没有找到 WorkBuddy 登录态",
-                           hint="请先打开一次 WorkBuddy 并登录，之后本工具就能一直用这份登录态签到。")
+        hint = "请先打开一次 WorkBuddy 并登录，之后本工具就能一直用这份登录态签到。"
+        # 扫描到了疑似文件但格式不同 → 给更具体的提示，方便反馈
+        others = [p for p in _discover_auth_files() if p.is_file()]
+        if others:
+            hint = ("找到了疑似登录文件但无法识别：" + str(others[0].name)
+                    + "。请运行 --diagnose 把输出反馈给开发者。")
+        raise CheckinError("本机没有找到 WorkBuddy 登录态", hint=hint)
     try:
         with open(auth_path, "r", encoding="utf-8") as handle:
             info = json.load(handle)
@@ -1072,16 +1145,32 @@ def diagnose() -> None:
     print(f"资源目录：{RES_DIR}")
     print(f"解密器：{HELPER_JS}（{'存在' if HELPER_JS.is_file() else '缺失'}）")
     print(f"运行时数据：{RUNTIME_DIR}")
-    print("\n登录态候选位置：")
-    for path in auth_candidates():
-        print(f"  {'[已找到]' if path.is_file() else '[未找到]'} {path}")
-    print("\n客户端程序（可执行运行时）：")
+
+    print("\n=== 登录态探测 ===")
+    report = scan_report()
+    print("已知候选位置：")
+    for path, exists in report["known"]:
+        print(f"  {'[已找到]' if exists else '[未找到]'} {path}")
+    print("模糊搜索结果：")
+    if report["discovered"]:
+        for path in report["discovered"]:
+            try:
+                size = path.stat().st_size
+            except OSError:
+                size = 0
+            print(f"  [命中] {path}  ({size} 字节)")
+    else:
+        print("  （没有找到任何疑似登录态文件）")
+        print("  提示：请先打开一次 WorkBuddy 并完成登录，再运行本诊断。")
+
+    print("\n=== 客户端程序 ===")
     runtimes = find_runtimes()
     if not runtimes:
         print("  （没有找到；可设环境变量 WORKBUDDY_EXE 指向客户端可执行文件）")
     for path in runtimes:
         print(f"  {path}")
-    print("\n签到状态：", end="")
+
+    print("\n=== 签到状态 ===")
     r = checkin(dry_run=True)
     print(f"{r.at} · {r.message}")
     if r.hint:
