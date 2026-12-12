@@ -125,26 +125,35 @@ def _localappdata() -> Path:
 
 # 登录态文件候选位置（已知写法，命中即用，最快）。
 # Windows：LOCALAPPDATA\CodeBuddyExtension\Data\Public\auth
-# macOS：WorkBuddy 是标准 Electron 应用（Bundle ID com.workbuddy.workbuddy），
-#        真实数据目录尚未确认，先列常见写法，命中不了再走全盘模糊搜索。
+# macOS（2026-12 用户实机确认，~/Library/Application Support 下有三个目录）：
+#   CodeBuddyExtension/         ← 与 Windows 同名
+#   WorkBuddy/                  ← 权限 drwx------（仅本人可读）
+#   com.tencent.workbuddy.mac/  ← Bundle ID 形式
+# 命中不了再走全盘模糊搜索兜底。
 _MAC_APP_SUPPORT = Path.home() / "Library" / "Application Support"
+_MAC_BUDDY_ROOTS = (
+    _MAC_APP_SUPPORT / "CodeBuddyExtension",
+    _MAC_APP_SUPPORT / "WorkBuddy",
+    _MAC_APP_SUPPORT / "com.tencent.workbuddy.mac",
+)
+# 每个根目录下，登录态文件可能的相对路径（按可能性排序）
+_MAC_AUTH_RELATIVE = (
+    Path("Data") / "Public" / "auth" / "workbuddy-desktop.info",
+    Path("auth") / "workbuddy-desktop.info",
+    Path("Data") / "auth" / "workbuddy-desktop.info",
+    Path("Public") / "auth" / "workbuddy-desktop.info",
+    Path("workbuddy-desktop.info"),
+)
 _AUTH_CANDIDATES = [
     # Windows
     _localappdata() / "CodeBuddyExtension" / "Data" / "Public" / "auth" / "workbuddy-desktop.info",
-    # macOS：与 Windows 同构的目录
-    _MAC_APP_SUPPORT / "CodeBuddyExtension" / "Data" / "Public" / "auth" / "workbuddy-desktop.info",
-    # macOS：Electron 默认以产品名建目录
-    _MAC_APP_SUPPORT / "WorkBuddy" / "Data" / "Public" / "auth" / "workbuddy-desktop.info",
-    _MAC_APP_SUPPORT / "WorkBuddy" / "auth" / "workbuddy-desktop.info",
-    _MAC_APP_SUPPORT / "workbuddy" / "Data" / "Public" / "auth" / "workbuddy-desktop.info",
-    # macOS：按 Bundle ID 建目录
-    _MAC_APP_SUPPORT / "com.workbuddy.workbuddy" / "Data" / "Public" / "auth"
-    / "workbuddy-desktop.info",
-    _MAC_APP_SUPPORT / "com.workbuddy.workbuddy" / "auth" / "workbuddy-desktop.info",
 ]
+for _root in _MAC_BUDDY_ROOTS:
+    for _rel in _MAC_AUTH_RELATIVE:
+        _AUTH_CANDIDATES.append(_root / _rel)
 
 # 认定为「登录态文件」的特征：文件名或所在路径带这些关键词
-_AUTH_NAME_HINTS = ("workbuddy", "codebuddy", "buddy")
+_AUTH_NAME_HINTS = ("workbuddy", "codebuddy", "buddy", "tencent")
 _AUTH_FILE_HINTS = ("workbuddy-desktop.info", "desktop.info", "auth.json", "session.enc")
 # 扫描时跳过的目录（体积大、无关）
 _SKIP_DIRS = {"node_modules", "Cache", "Code Cache", "GPUCache", "CachedData",
@@ -228,7 +237,7 @@ def _discover_auth_files(max_depth: int = 5, force: bool = False) -> list[Path]:
 
 def auth_file() -> Path | None:
     """每次调用都重新探测，这样「先开程序、后登录客户端」也能读到。"""
-    for path in _AUTH_CANDIDATES:
+    for path in auth_candidates():
         if path.is_file():
             return path
     for path in _discover_auth_files():
@@ -238,15 +247,66 @@ def auth_file() -> Path | None:
 
 
 def auth_candidates() -> list[Path]:
-    """已知的候选位置（报错时列出）。"""
-    return list(dict.fromkeys(_AUTH_CANDIDATES))
+    """已知的候选位置（只返回当前平台相关的，报错时列出）。"""
+    out = []
+    for path in dict.fromkeys(_AUTH_CANDIDATES):
+        in_mac_roots = any(str(path).startswith(str(r)) for r in _MAC_BUDDY_ROOTS)
+        if in_mac_roots and not IS_MAC:
+            continue
+        if not in_mac_roots and IS_MAC and "CodeBuddyExtension" in str(path):
+            # Windows 的 LOCALAPPDATA 路径在 Mac 上无意义
+            if "AppData" in str(path):
+                continue
+        out.append(path)
+    return out
+
+
+def list_buddy_dirs(max_files: int = 25) -> list[tuple[Path, list[str]]]:
+    """列出 macOS 上三个已知数据目录里实际有什么文件（诊断用）。
+
+    即使登录态文件名与预期不同，也能从这份清单里看出来。
+    只列相对路径与大小，不读内容。
+    """
+    result: list[tuple[Path, list[str]]] = []
+    for root in _MAC_BUDDY_ROOTS:
+        if not root.is_dir():
+            continue
+        entries: list[str] = []
+        base_depth = len(root.parts)
+        denied = False
+        try:
+            for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+                current = Path(dirpath)
+                depth = len(current.parts) - base_depth
+                if depth >= 4:
+                    dirnames[:] = []
+                dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS]
+                for name in sorted(filenames):
+                    path = current / name
+                    try:
+                        size = path.stat().st_size
+                    except OSError:
+                        size = 0
+                    entries.append(f"{path.relative_to(root)}  ({size} 字节)")
+                    if len(entries) >= max_files:
+                        break
+                if len(entries) >= max_files:
+                    break
+        except PermissionError:
+            denied = True
+        except OSError:
+            pass
+        if denied and not entries:
+            entries = ["（没有读取权限）"]
+        result.append((root, entries))
+    return result
 
 
 def scan_report(force: bool = True) -> dict:
-    """完整扫描报告：已知候选 + 模糊搜索命中，供诊断与界面提示使用。"""
+    """完整扫描报告：已知候选 + 模糊搜索命中 + 已知目录清单。"""
     known = [(p, p.is_file()) for p in auth_candidates()]
     discovered = [p for p in _discover_auth_files(force=force) if p.is_file()]
-    return {"known": known, "discovered": discovered}
+    return {"known": known, "discovered": discovered, "dirs": list_buddy_dirs()}
 
 
 def _clean_env() -> dict[str, str]:
@@ -1162,6 +1222,16 @@ def diagnose() -> None:
     else:
         print("  （没有找到任何疑似登录态文件）")
         print("  提示：请先打开一次 WorkBuddy 并完成登录，再运行本诊断。")
+
+    if IS_MAC and report["dirs"]:
+        print("\n=== 客户端数据目录内容 ===")
+        for root, entries in report["dirs"]:
+            print(f"{root}/")
+            if entries:
+                for line in entries:
+                    print(f"    {line}")
+            else:
+                print("    （空目录，或没有读取权限）")
 
     print("\n=== 客户端程序 ===")
     runtimes = find_runtimes()

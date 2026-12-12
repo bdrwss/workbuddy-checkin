@@ -104,21 +104,41 @@ jobs:
           fi
           echo "✅ 模糊扫描在 macOS 上执行正常"
 
-      - name: 验证模拟登录态能被扫描到
+      - name: 验证模拟登录态能被扫描到（三个真实目录名）
         run: |
-          # 造一个假的登录态文件，验证模糊扫描能否发现（不涉及真实账号）
-          FAKE_DIR="$HOME/Library/Application Support/WorkBuddy/Data/Public/auth"
-          mkdir -p "$FAKE_DIR"
-          echo '{"auth":{"accessToken":"fake"},"account":{"uid":"test"}}' > "$FAKE_DIR/workbuddy-desktop.info"
+          # 按用户实机确认的三个目录名各造一个假登录态，验证都能被发现
+          BASE="$HOME/Library/Application Support"
+          for DIR in "CodeBuddyExtension" "WorkBuddy" "com.tencent.workbuddy.mac"; do
+            mkdir -p "$BASE/$DIR/Data/Public/auth"
+            echo '{"auth":{"accessToken":"fake"},"account":{"uid":"test"}}' \
+              > "$BASE/$DIR/Data/Public/auth/workbuddy-desktop.info"
+          done
+          # WorkBuddy 目录在真实机器上是 drwx------，这里还原权限，验证不影响读取
+          chmod 700 "$BASE/WorkBuddy"
+
           OUT=$(python app.py --diagnose 2>&1 || true)
-          if echo "$OUT" | grep -q "WorkBuddy/Data/Public/auth/workbuddy-desktop.info"; then
-            echo "✅ 模糊扫描成功发现模拟登录态文件"
+          echo "--- 扫描结果 ---"
+          echo "$OUT" | sed -n '/=== 登录态探测 ===/,/=== 客户端程序 ===/p'
+
+          FAIL=0
+          for DIR in "CodeBuddyExtension" "WorkBuddy" "com.tencent.workbuddy.mac"; do
+            if echo "$OUT" | grep -q "$DIR/Data/Public/auth/workbuddy-desktop.info"; then
+              echo "✅ 发现 $DIR"
+            else
+              echo "❌ 没发现 $DIR"
+              FAIL=1
+            fi
+          done
+          # 验证「客户端数据目录内容」段落正常输出
+          if echo "$OUT" | grep -q "=== 客户端数据目录内容 ==="; then
+            echo "✅ 目录清单输出正常"
           else
-            echo "❌ 模糊扫描没能发现模拟文件，扫描逻辑有问题"
-            echo "$OUT"
-            exit 1
+            echo "❌ 缺少目录清单段落"
+            FAIL=1
           fi
-          rm -rf "$HOME/Library/Application Support/WorkBuddy"
+          [ $FAIL -eq 0 ] || { echo "$OUT"; exit 1; }
+
+          rm -rf "$BASE/CodeBuddyExtension" "$BASE/WorkBuddy" "$BASE/com.tencent.workbuddy.mac"
 
       - name: 验证 Electron 运行时能执行解密脚本
         run: |
