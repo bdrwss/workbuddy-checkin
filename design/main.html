@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="dsh-design" content="desktop windows 420x600">
+<meta name="dsh-states" content="ready:待签到, already:今日已签, claimed:签到成功, checking:查询中, nologin:未登录, error:失败" data-mock="stage">
+<title>主窗口 · WorkBuddy 签到助手</title>
+<link rel="stylesheet" href="tokens.css">
+<style>
+  * { box-sizing: border-box; margin: 0; }
+  body {
+    font-family: "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+    background: var(--color-bg); color: var(--color-text);
+    width: 420px; height: 600px; overflow: hidden;
+    -webkit-font-smoothing: antialiased;
+  }
+  .titlebar { height: 40px; display: flex; align-items: center; gap: 8px; padding: 0 12px; }
+  .titlebar .mark {
+    width: 18px; height: 18px; border-radius: 5px; background: var(--color-text);
+    color: #fff; font-size: 11px; font-weight: 700; display: grid; place-items: center;
+  }
+  .titlebar span { font-size: 12px; color: var(--color-muted); }
+  main { padding: 8px 24px 20px; display: flex; flex-direction: column; height: calc(100% - 40px); }
+  .card {
+    background: var(--color-surface); border: 1px solid var(--color-line);
+    border-radius: var(--radius-md); padding: 24px 24px 20px; text-align: center;
+    box-shadow: var(--shadow-sm);
+  }
+  .state-icon { width: 56px; height: 56px; margin: 0 auto 16px; }
+  .state-icon svg { width: 56px; height: 56px; }
+  .is-ok { color: #16a34a; } .is-warn { color: #d97706; } .is-wait { color: var(--color-primary); }
+  h1 { font-size: 22px; font-weight: 600; letter-spacing: -0.02em; line-height: 1.3; }
+  .sub { font-size: 13px; color: var(--color-muted); line-height: 1.6; margin-top: 8px; }
+  .stats {
+    display: flex; justify-content: center; gap: 8px; margin-top: 20px; padding-top: 18px;
+    border-top: 1px solid var(--color-line); font-size: 13px; color: var(--color-muted);
+    font-variant-numeric: tabular-nums;
+  }
+  .stats b { color: var(--color-text); font-size: 15px; font-weight: 600; }
+  .stats .sep { color: var(--color-muted); }
+  .hintbox {
+    margin-top: 16px; background: #fffbeb; border: 1px solid #fde68a; border-radius: var(--radius-sm);
+    padding: 10px 14px; font-size: 12.5px; line-height: 1.6; color: #92400e; text-align: left;
+  }
+  .btn-primary {
+    margin-top: 24px; width: 100%; height: 44px; border: 0; border-radius: var(--radius-sm);
+    background: var(--color-primary); color: #fff; font-size: 15px; font-weight: 600; cursor: pointer;
+    transition: background var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease);
+    font-family: inherit;
+  }
+  .btn-primary:hover { background: #1d4ed8; }
+  .btn-primary:active { transform: scale(.985); }
+  .btn-primary:disabled { background: #d4d4d8; color: #71717a; cursor: default; transform: none; }
+  .btn-primary.done { background: #dcfce7; color: #15803d; }
+  .btn-secondary {
+    margin-top: 24px; width: 100%; height: 44px; border: 0; border-radius: var(--radius-sm);
+    background: #f4f4f5; color: #3f3f46; font-size: 15px; font-weight: 600; cursor: pointer;
+    transition: background var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease);
+    font-family: inherit;
+  }
+  .btn-secondary:hover { background: #e4e4e7; }
+  .btn-secondary:active { transform: scale(.985); }
+  .btn-ghost {
+    margin-top: 10px; width: 100%; height: 36px; border: 0; background: transparent;
+    color: var(--color-primary); font-size: 13px; cursor: pointer; font-family: inherit;
+  }
+  .btn-ghost:hover { text-decoration: underline; }
+  .assure { margin-top: 16px; display: flex; flex-direction: column; gap: 6px; }
+  .assure li { list-style: none; font-size: 12.5px; color: var(--color-muted); display: flex; gap: 8px; align-items: baseline; }
+  .assure li::before { content: ""; width: 4px; height: 4px; border-radius: 50%; background: #a1a1aa; flex: none; transform: translateY(-2px); }
+  .foot { margin-top: auto; padding-top: 16px; border-top: 1px solid var(--color-line); }
+  .auto-row { display: flex; align-items: center; justify-content: space-between; }
+  .auto-row .lbl { font-size: 13px; }
+  .auto-row .lbl small { display: block; font-size: 11.5px; color: var(--color-muted); margin-top: 2px; }
+  .switch { width: 40px; height: 24px; border-radius: 999px; background: #d4d4d8; border: 0; cursor: pointer; position: relative; flex: none; transition: background var(--dur) var(--ease); }
+  .switch::after { content: ""; position: absolute; top: 3px; left: 3px; width: 18px; height: 18px; border-radius: 50%; background: #fff; box-shadow: var(--shadow-sm); transition: left var(--dur) var(--ease-spring); }
+  .switch.on { background: var(--color-primary); }
+  .switch.on::after { left: 19px; }
+  .meta-row { display: flex; justify-content: space-between; margin-top: 12px; font-size: 11.5px; color: var(--color-muted); font-variant-numeric: tabular-nums; }
+  .spinner { width: 44px; height: 44px; margin: 6px auto; border-radius: 50%; border: 4px solid #dbeafe; border-top-color: var(--color-primary); animation: spin 0.9s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  @media (prefers-reduced-motion: reduce) { .spinner { animation: none; } }
+</style>
+</head>
+<body>
+<div class="titlebar"><div class="mark">W</div><span>WorkBuddy 签到助手</span></div>
+<main>
+  <section class="card">
+    <!-- 待签到 -->
+    <div data-mock-show="stage == 'ready'">
+      <div class="state-icon is-wait"><svg><use href="icons.svg#ic-tabler-circle-check-outline"></use></svg></div>
+      <h1>今天还没签到</h1>
+      <p class="sub">不用打开 WorkBuddy，点一次按钮就能领取今天的积分。</p>
+      <div class="stats"><span>连续 <b data-mock-text="streak"></b> 天</span><span class="sep">|</span><span>累计 <b data-mock-text="total"></b> 积分</span></div>
+      <button class="btn-primary" data-mock-set="stage = 'claimed'">立即签到</button>
+    </div>
+    <!-- 查询中 -->
+    <div data-mock-show="stage == 'checking'">
+      <div class="spinner"></div>
+      <h1>正在查询今日状态…</h1>
+      <p class="sub">打开后自动查询一次，通常一秒左右。</p>
+      <button class="btn-primary" disabled>请稍候…</button>
+    </div>
+    <!-- 今日已签 -->
+    <div data-mock-show="stage == 'already'">
+      <div class="state-icon is-ok"><svg><use href="icons.svg#ic-tabler-circle-check-outline"></use></svg></div>
+      <h1>今日已签到</h1>
+      <p class="sub">本次已领 +<span data-mock-text="todayCredits"></span> 积分，明天再来。</p>
+      <div class="stats"><span>连续 <b data-mock-text="streak"></b> 天</span><span class="sep">|</span><span>累计 <b data-mock-text="total"></b> 积分</span></div>
+      <button class="btn-secondary" data-mock-set="stage = 'ready'">重新查询</button>
+    </div>
+    <!-- 签到成功 -->
+    <div data-mock-show="stage == 'claimed'">
+      <div class="state-icon is-ok"><svg><use href="icons.svg#ic-tabler-circle-check-outline"></use></svg></div>
+      <h1>签到成功</h1>
+      <p class="sub">本次 +<span data-mock-text="todayCredits"></span> 积分已到账，领取时间 <span data-mock-text="claimedAt"></span>。</p>
+      <div class="stats"><span>连续 <b data-mock-text="streak"></b> 天</span><span class="sep">|</span><span>累计 <b data-mock-text="total"></b> 积分</span></div>
+      <button class="btn-secondary" data-mock-set="stage = 'ready'">重新查询</button>
+    </div>
+    <!-- 未登录 -->
+    <div data-mock-show="stage == 'nologin'">
+      <div class="state-icon is-warn"><svg><use href="icons.svg#ic-tabler-alert-triangle-outline"></use></svg></div>
+      <h1>还没检测到登录</h1>
+      <p class="sub">本工具使用的是你已在电脑上登录的账号，不会保存密码。</p>
+      <div class="hintbox">请先打开一次 WorkBuddy 并完成登录，再回到这里点「重新查询」。</div>
+      <button class="btn-primary" data-mock-set="stage = 'ready'">重新查询</button>
+    </div>
+    <!-- 失败 -->
+    <div data-mock-show="stage == 'error'">
+      <div class="state-icon is-warn"><svg><use href="icons.svg#ic-tabler-alert-triangle-outline"></use></svg></div>
+      <h1>这次没签成</h1>
+      <p class="sub">请检查一下网络连接，或者过几分钟再试一次。</p>
+      <button class="btn-primary" data-mock-set="stage = 'claimed'">重试</button>
+    </div>
+  </section>
+
+  <ul class="assure">
+    <li>不用打开 WorkBuddy 客户端，签到在后台几秒内完成</li>
+    <li>不会保存账号密码，登录态过期时打开一次客户端即可</li>
+    <li>多点几次也不会重复领取，已签到会自动跳过</li>
+  </ul>
+
+  <div class="foot">
+    <div class="auto-row">
+      <div class="lbl">每天自动签到<small>每天 09:10 静默运行，不用守着电脑</small></div>
+      <button class="switch" data-mock-class="on: autoOn" data-mock-set="autoOn = !autoOn" aria-label="每天自动签到"></button>
+    </div>
+    <div class="meta-row"><span>版本 1.0.0</span><span>WorkBuddy 国内版</span></div>
+  </div>
+</main>
+</body>
+</html>

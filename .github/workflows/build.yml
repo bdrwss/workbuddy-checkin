@@ -1,0 +1,113 @@
+name: Build WorkBuddy Checkin
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  # ---------------------------------------------------------------- macOS --
+  build-macos:
+    name: macOS 版（Universal，Intel + Apple Silicon）
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 安装打包依赖
+        run: |
+          python -m pip install --upgrade pip
+          pip install pyinstaller
+
+      - name: 生成应用图标（icns）
+        run: python gen_mac_icon.py
+
+      - name: 打包 .app
+        run: |
+          pyinstaller --noconfirm --clean --windowed \
+            --name "WorkBuddy签到助手" \
+            --target-arch universal2 \
+            --icon app.icns \
+            --add-data "wb_helper.js:." \
+            --add-data "switch_on.png:." \
+            --add-data "switch_off.png:." \
+            --add-data "icon_ok.png:." \
+            --add-data "icon_warn.png:." \
+            --osx-bundle-identifier "cn.workbuddy.checkin" \
+            app.py
+
+      - name: 打包成 zip（保留可执行权限）
+        run: |
+          cd dist
+          ditto -c -k --sequesterRsrc --keepParent "WorkBuddy签到助手.app" "WorkBuddy签到助手-macOS.zip"
+          ls -lh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WorkBuddy-Checkin-macOS
+          path: dist/WorkBuddy签到助手-macOS.zip
+          if-no-files-found: error
+
+  # -------------------------------------------------------------- Windows --
+  build-windows:
+    name: Windows 版（单文件 EXE）
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 安装打包依赖
+        run: |
+          python -m pip install --upgrade pip
+          pip install pyinstaller
+
+      - name: 打包 EXE
+        run: python build.py
+
+      - name: 打包成 zip
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "dist\WorkBuddy签到助手.exe","学员使用说明.md" `
+            -DestinationPath "dist\WorkBuddy签到助手-Windows.zip" -Force
+          Get-ChildItem dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WorkBuddy-Checkin-Windows
+          path: dist/WorkBuddy签到助手-Windows.zip
+          if-no-files-found: error
+
+  # --------------------------------------------------------------- Release --
+  release:
+    name: 发布到 Releases（打 tag 时）
+    needs: [build-macos, build-windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/WorkBuddy-Checkin-macOS/WorkBuddy签到助手-macOS.zip
+            artifacts/WorkBuddy-Checkin-Windows/WorkBuddy签到助手-Windows.zip
+          body: |
+            WorkBuddy 签到助手
+
+            - **macOS**：下载 `WorkBuddy签到助手-macOS.zip`，解压后把 .app 拖进「应用程序」。
+              首次打开若提示「无法验证开发者」，右键点 .app → 打开 → 再点「打开」。
+            - **Windows**：下载 `WorkBuddy签到助手-Windows.zip`，解压后双击 exe。
+
+            使用前请先打开一次 WorkBuddy 并完成登录。

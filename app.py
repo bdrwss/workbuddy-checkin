@@ -1,0 +1,1013 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+"""WorkBuddy 签到助手 —— 独立轻量版。
+
+仅负责 WorkBuddy（国内版）一家签到：打开自动查状态，一个按钮领取，
+可选每天 09:10 静默自动签到（Windows 计划任务，无常驻进程）。
+全程只用 Python 标准库，不打开客户端、不保存账号密码。
+"""
+from __future__ import annotations
+
+import html
+import json
+import os
+import queue
+import re
+import subprocess
+import sys
+import threading
+import time
+import tkinter as tk
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from tkinter import messagebox
+from typing import Any
+
+# --------------------------------------------------------------------------- #
+# 常量
+# --------------------------------------------------------------------------- #
+VERSION = "1.0.0"
+APP_TITLE = "WorkBuddy 签到助手"
+TASK_NAME = "WorkBuddyCheckin_Daily"
+TASK_TIME = "09:10"
+HTTP_TIMEOUT = 20
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+FROZEN = bool(getattr(sys, "frozen", False))
+BASE_DIR = Path(sys.executable).resolve().parent if FROZEN else Path(__file__).resolve().parent
+RES_DIR = Path(getattr(sys, "_MEIPASS", BASE_DIR))
+# 运行时日志与状态写到系统临时目录，不在程序目录生成任何文件夹
+import tempfile  # noqa: E402
+RUNTIME_DIR = Path(tempfile.gettempdir()) / "WorkBuddyCheckin"
+LOG_DIR = RUNTIME_DIR / "logs"
+STATE_DIR = RUNTIME_DIR / "state"
+HELPER_JS = RES_DIR / "wb_helper.js"
+ICON_FILE = RES_DIR / "app.ico"
+
+
+def _asset(name: str) -> Path:
+    """内置图片资源：打包后在 _MEIPASS，源码模式在脚本旁。"""
+    direct = RES_DIR / name
+    if direct.is_file():
+        return direct
+    return Path(__file__).resolve().parent / name
+
+# 配色（极简白：黑白 + 一点蓝）
+BG = "#fafaf9"
+SURFACE = "#ffffff"
+TEXT = "#18181b"
+MUTED = "#5f6368"
+LINE = "#e4e4e7"
+PRIMARY = "#2563eb"
+PRIMARY_DARK = "#1d4ed8"
+SUCCESS = "#16a34a"
+DONE_BG = "#dcfce7"
+DONE_FG = "#15803d"
+WARN = "#d97706"
+HINT_BG = "#fffbeb"
+HINT_LINE = "#fde68a"
+HINT_TEXT = "#92400e"
+
+# 状态
+ST_CHECKING = "checking"
+ST_READY = "ready"
+ST_ALREADY = "already"
+ST_CLAIMED = "claimed"
+ST_NOLOGIN = "nologin"
+ST_ERROR = "error"
+
+
+# --------------------------------------------------------------------------- #
+# 错误 / 数据
+# --------------------------------------------------------------------------- #
+class CheckinError(Exception):
+    def __init__(self, message: str, hint: str = ""):
+        super().__init__(message)
+        self.hint = hint
+
+
+@dataclass
+class Session:
+    token: str
+    uid: str
+    domain: str
+    expires: str
+
+
+@dataclass
+class Result:
+    state: str = ST_ERROR
+    message: str = ""
+    credits: int | None = None
+    streak: int | None = None
+    total: int | None = None
+    hint: str = ""
+    at: str = ""
+
+
+# --------------------------------------------------------------------------- #
+# 路径与运行时探测（Windows / macOS 双平台）
+# --------------------------------------------------------------------------- #
+IS_WIN = sys.platform.startswith("win")
+IS_MAC = sys.platform == "darwin"
+
+
+def _localappdata() -> Path:
+    if IS_WIN:
+        return Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
+    return Path.home() / "Library" / "Application Support"
+
+
+# 登录态文件候选位置：Windows 是 LOCALAPPDATA，macOS 是 ~/Library/Application Support
+_AUTH_CANDIDATES = [
+    _localappdata() / "CodeBuddyExtension" / "Data" / "Public" / "auth" / "workbuddy-desktop.info",
+    Path.home() / "Library" / "Application Support" / "CodeBuddyExtension" / "Data" / "Public"
+    / "auth" / "workbuddy-desktop.info",
+    Path.home() / "Library" / "Application Support" / "WorkBuddy" / "Data" / "Public"
+    / "auth" / "workbuddy-desktop.info",
+]
+WB_AUTH = next((p for p in _AUTH_CANDIDATES if p.is_file()), _AUTH_CANDIDATES[0])
+
+
+def auth_candidates() -> list[Path]:
+    """所有可能的登录态位置，用于报错时给出提示。"""
+    return list(dict.fromkeys(_AUTH_CANDIDATES))
+
+
+def _clean_env() -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items()
+           if not k.upper().startswith(("NODE_", "ELECTRON_", "WORKBUDDY_"))}
+    env["ELECTRON_RUN_AS_NODE"] = "1"
+    return env
+
+
+def _run_helper(runtime: Path, request: dict) -> dict:
+    if not HELPER_JS.is_file():
+        raise CheckinError("工具文件缺失：wb_helper.js",
+                           hint="请重新下载安装包，确保程序完整。")
+    code = HELPER_JS.read_text(encoding="utf-8")
+    payload = json.dumps(dict(request, version=1), ensure_ascii=True).encode("ascii")
+    try:
+        done = subprocess.run(
+            [str(runtime), "-e", code], input=payload, capture_output=True,
+            timeout=30, env=_clean_env(), creationflags=NO_WINDOW,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise CheckinError("凭据解密超时",
+                           hint="重启电脑后再试，或打开一次 WorkBuddy 重新登录。") from exc
+    except OSError as exc:
+        raise CheckinError(f"无法启动 WorkBuddy 运行时：{exc}",
+                           hint="确认客户端安装完整；装在非常规位置时，可设 WORKBUDDY_EXE 指向客户端程序。") from exc
+    out = done.stdout.decode("utf-8", "replace")[:65536]
+    for line in reversed(out.splitlines()):
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            cand = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(cand, dict) and cand.get("version") == 1:
+            return cand
+    err = done.stderr.decode("utf-8", "replace").strip()[:200]
+    raise CheckinError("凭据解密失败（运行时没有返回）" + (f"：{err}" if err else ""),
+                       hint="打开一次 WorkBuddy 确认能正常登录。")
+
+
+def _parse_ver(name: str) -> tuple[int, ...] | None:
+    m = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", name)
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
+def _registry_roots() -> list[Path]:
+    try:
+        import winreg
+    except ImportError:
+        return []
+    roots: list[Path] = []
+    hives = (
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
+        (winreg.HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+    )
+    for hive, key_path in hives:
+        try:
+            parent = winreg.OpenKey(hive, key_path)
+        except OSError:
+            continue
+        with parent:
+            for index in range(winreg.QueryInfoKey(parent)[0]):
+                try:
+                    entry = winreg.OpenKey(parent, winreg.EnumKey(parent, index))
+                except OSError:
+                    continue
+                with entry:
+                    def val(name: str) -> str:
+                        try:
+                            return str(winreg.QueryValueEx(entry, name)[0] or "")
+                        except OSError:
+                            return ""
+
+                    if "workbuddy" not in val("DisplayName").replace(" ", "").lower():
+                        continue
+                    for raw in (val("DisplayIcon"), val("UninstallString")):
+                        cand = raw.strip().strip('"').split(",")[0].strip().strip('"')
+                        if cand.lower().endswith(".exe") and Path(cand).is_file():
+                            roots.append(Path(cand).parent)
+                    loc = val("InstallLocation").strip().strip('"')
+                    if loc and Path(loc).is_dir():
+                        roots.append(Path(loc))
+    return roots
+
+
+def find_runtimes() -> list[Path]:
+    override = os.environ.get("WORKBUDDY_EXE")
+    if override:
+        p = Path(override)
+        return [p] if p.is_file() else []
+    if IS_MAC:
+        return _find_runtimes_mac()
+    return _find_runtimes_win()
+
+
+def _collect_versions(root: Path, exe_names: tuple[str, ...]) -> list[Path]:
+    """在一个安装根目录里找可执行文件，versions/<版本> 优先且按版本倒序。"""
+    found: list[Path] = []
+    versions = root / "versions"
+    if versions.is_dir():
+        cands: list[tuple[tuple[int, ...], Path]] = []
+        try:
+            children = list(versions.iterdir())
+        except OSError:
+            children = []
+        for child in children:
+            ver = _parse_ver(child.name)
+            if not ver:
+                continue
+            for name in exe_names:
+                path = child / name
+                if path.is_file():
+                    cands.append((ver, path))
+                    break
+        found += [p for _, p in sorted(cands, key=lambda x: x[0], reverse=True)]
+    for name in exe_names:
+        path = root / name
+        if path.is_file():
+            found.append(path)
+    return found
+
+
+def _find_runtimes_win() -> list[Path]:
+    roots = _registry_roots()
+    for base in (os.environ.get("ProgramFiles"), os.environ.get("ProgramFiles(x86)"),
+                 os.environ.get("ProgramW6432"), str(_localappdata() / "Programs")):
+        if base:
+            roots.append(Path(base) / "WorkBuddy")
+    for drive in "CDEF":
+        for folder in ("Program Files", "ProgramFiles", "ProgramFiles64", "apps"):
+            roots.append(Path(f"{drive}:\\{folder}") / "WorkBuddy")
+    exe_names = ("WorkBuddy-app.exe", "WorkBuddy.exe")
+    found: list[Path] = []
+    seen: set[str] = set()
+    for root in roots:
+        if not root.is_dir() or str(root).casefold() in seen:
+            continue
+        seen.add(str(root).casefold())
+        found += _collect_versions(root, exe_names)
+    return found
+
+
+def _find_runtimes_mac() -> list[Path]:
+    """macOS 上客户端装在 /Applications 的 .app 包里，可执行文件在 Contents/MacOS。"""
+    roots = [
+        Path("/Applications/WorkBuddy.app"),
+        Path.home() / "Applications" / "WorkBuddy.app",
+        Path("/Applications/CodeBuddy.app"),
+        Path.home() / "Applications" / "CodeBuddy.app",
+    ]
+    exe_names = ("WorkBuddy-app", "WorkBuddy", "CodeBuddy")
+    found: list[Path] = []
+    seen: set[str] = set()
+    for app in roots:
+        if not app.is_dir() or str(app) in seen:
+            continue
+        seen.add(str(app))
+        macos = app / "Contents" / "MacOS"
+        if not macos.is_dir():
+            continue
+        found += _collect_versions(macos, exe_names)
+        # 也扫 .app 包根目录的 versions/（部分版本布局不同）
+        found += _collect_versions(app / "Contents" / "Resources", exe_names)
+    return found
+
+
+# --------------------------------------------------------------------------- #
+# 会话 / 接口
+# --------------------------------------------------------------------------- #
+def read_session() -> Session:
+    if not WB_AUTH.is_file():
+        raise CheckinError("本机没有找到 WorkBuddy 登录态",
+                           hint="请先打开一次 WorkBuddy 并登录，之后本工具就能一直用这份登录态签到。")
+    try:
+        with open(WB_AUTH, "r", encoding="utf-8") as handle:
+            info = json.load(handle)
+    except (OSError, ValueError) as exc:
+        raise CheckinError(f"读取登录态失败：{exc}", hint="客户端可能正在写入，稍后再试。") from exc
+
+    auth = info.get("auth") or {}
+    account = info.get("account") or {}
+    field = auth.get("accessToken")
+    if not field:
+        raise CheckinError("WorkBuddy 处于未登录状态", hint="打开一次 WorkBuddy 完成登录。")
+
+    token = ""
+    if isinstance(field, str) and field.strip():
+        token = field.strip()
+    elif isinstance(field, dict):
+        runtimes = find_runtimes()
+        if not runtimes:
+            raise CheckinError("找不到 WorkBuddy 客户端程序",
+                               hint="确认客户端安装完整；装在非常规位置时，可设 WORKBUDDY_EXE 指向 WorkBuddy-app.exe。")
+        first_error = ""
+        for runtime in runtimes:
+            reply: dict = {}
+            try:
+                reply = _run_helper(runtime, {"operation": "decrypt", "value": field})
+                if reply.get("ok"):
+                    token = str(reply.get("accessToken") or "")
+                    if token:
+                        break
+            except CheckinError as exc:
+                if not first_error:
+                    first_error = str(exc)
+            reason = str(reply.get("reason") or "") if isinstance(reply, dict) else ""
+            if reason and not first_error:
+                first_error = reason
+        if not token:
+            hints = {
+                "RUNTIME_UNAVAILABLE": "客户端版本不提供解密接口，请把 WorkBuddy 更新到最新版。",
+                "KEY_MISMATCH": "登录态与客户端版本不匹配，打开一次 WorkBuddy 重新写入登录态。",
+                "DECRYPT_FAILED": "登录态已损坏，在客户端里退出登录再登录一次。",
+                "UNSUPPORTED_ENVELOPE": "客户端更换了加密格式，需要更新本工具。",
+            }
+            raise CheckinError(first_error or "凭据解密失败",
+                               hint=hints.get(first_error, "打开一次 WorkBuddy 确认能正常登录。"))
+    else:
+        raise CheckinError("登录态格式无法识别", hint="请打开一次 WorkBuddy 重新登录。")
+
+    expires = ""
+    exp = auth.get("expiresAt")
+    if isinstance(exp, (int, float)) and exp > 0:
+        expires = datetime.fromtimestamp(exp / 1000).strftime("%Y-%m-%d %H:%M")
+        if exp / 1000 < time.time():
+            raise CheckinError("WorkBuddy 登录态已过期",
+                               hint="打开一次 WorkBuddy（保持登录）即可自动续期，再回来重试。")
+    return Session(token=token, uid=str(account.get("uid") or ""),
+                   domain=str(auth.get("domain") or "www.workbuddy.cn"), expires=expires)
+
+
+def _post(session: Session, path: str) -> tuple[int, dict, str]:
+    headers = {
+        "Authorization": "Bearer " + session.token,
+        "X-User-Id": session.uid,
+        "X-Domain": session.domain,
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "User-Agent": UA,
+    }
+    req = urllib.request.Request("https://" + session.domain + path,
+                                 data=b"{}", headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as response:
+            text = response.read().decode("utf-8", "replace")
+            status = response.status
+    except urllib.error.HTTPError as exc:
+        text = exc.read().decode("utf-8", "replace")
+        status = exc.code
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise CheckinError(f"网络请求失败：{exc}",
+                           hint=f"请检查网络或代理是否能访问 {session.domain}。") from exc
+    try:
+        data = json.loads(text)
+    except ValueError:
+        data = {}
+    return status, (data if isinstance(data, dict) else {}), text
+
+
+def _int_of(data: dict, *keys: str) -> int | None:
+    for key in keys:
+        value = data.get(key)
+        if isinstance(value, (int, float)):
+            return int(value)
+    return None
+
+
+def checkin(dry_run: bool = False) -> Result:
+    r = Result()
+    try:
+        session = read_session()
+        status, status_json, status_text = _post(
+            session, "/v2/billing/meter/checkin-activity-status")
+        if status in (401, 403):
+            raise CheckinError("登录态已失效", hint="打开一次 WorkBuddy 重新登录，再回来重试。")
+        data = status_json.get("data") if isinstance(status_json.get("data"), dict) else {}
+        if status != 200 or status_json.get("code") not in (0, None):
+            raise CheckinError(f"查询签到状态失败：HTTP {status} "
+                               f"{status_json.get('msg') or status_text[:120]}")
+        r.streak = _int_of(data, "streak_days")
+        r.total = _int_of(data, "total_credits")
+
+        if data.get("today_checked_in") is True:
+            r.state = ST_ALREADY
+            r.credits = _int_of(data, "today_credit")
+            r.message = (f"本次已领 +{r.credits} 积分，明天再来。"
+                         if r.credits else "今天已签过，明天记得再来。")
+            r.at = "今日已签"
+            return r
+
+        if data.get("active") is False:
+            r.state = ST_ALREADY
+            r.message = "当前账号暂时没有进行中的签到活动，无需领取。"
+            r.at = "暂无活动"
+            return r
+
+        if dry_run:
+            r.state = ST_READY
+            r.message = "今天还没签到，点一次按钮就能领取今天的积分。"
+            r.at = "待签到"
+            return r
+
+        code, claim_json, claim_text = _post(session, "/v2/billing/meter/daily-checkin")
+        if code in (401, 403):
+            raise CheckinError("登录态已失效", hint="打开一次 WorkBuddy 重新登录。")
+        cval = claim_json.get("code")
+        if code == 200 and cval in (0, None):
+            claim_data = (claim_json.get("data")
+                          if isinstance(claim_json.get("data"), dict) else {})
+            r.state = ST_CLAIMED
+            r.credits = (_int_of(claim_data, "credit", "credits")
+                         or _int_of(data, "daily_credit"))
+            r.streak = _int_of(claim_data, "streak_days") or r.streak
+            r.message = f"本次 +{r.credits or 0} 积分已到账，领取时间 {datetime.now():%H:%M}。"
+            r.at = "签到成功"
+            return r
+        msg = str(claim_json.get("msg") or claim_text[:150])
+        if cval == 10001 and "已签" in msg:
+            r.state = ST_ALREADY
+            r.message = "已确认今天领过了，明天再来。"
+            r.at = "今日已签"
+            return r
+        raise CheckinError(f"领取失败：HTTP {code} {msg}")
+    except CheckinError as exc:
+        words = ("没有找到", "未登录", "登录态", "找不到", "已过期", "解密失败",
+                 "无法启动", "缺失", "格式无法识别")
+        r.state = ST_NOLOGIN if any(w in str(exc) for w in words) else ST_ERROR
+        r.message = str(exc)
+        r.hint = exc.hint
+        r.at = "需要处理"
+    except Exception as exc:  # noqa: BLE001
+        r.state = ST_ERROR
+        r.message = f"签到异常：{exc}"
+        r.at = "出错了"
+    return r
+
+
+# --------------------------------------------------------------------------- #
+# 计划任务 / 日志
+# --------------------------------------------------------------------------- #
+def write_log(event: str, **kw: Any) -> None:
+    try:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        path = LOG_DIR / "checkin.log"
+        if path.exists() and path.stat().st_size > 1048576:
+            path.replace(LOG_DIR / "checkin.log.1")
+        line = json.dumps({"time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                           "event": event, **kw}, ensure_ascii=False)
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(line + "\n")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _task_target() -> str:
+    """计划任务要执行的程序：打包后是自身，源码模式是 python + 脚本。"""
+    if FROZEN:
+        return sys.executable
+    return str(Path(__file__).resolve())
+
+
+def task_install() -> str:
+    if IS_MAC:
+        return _task_install_mac()
+    return _task_install_win()
+
+
+def task_uninstall() -> str:
+    if IS_MAC:
+        return _task_uninstall_mac()
+    return _task_uninstall_win()
+
+
+def task_is_installed() -> bool:
+    if IS_MAC:
+        return _PLIST_PATH.is_file()
+    return _task_is_installed_win()
+
+
+# ---------------------------- Windows：schtasks ---------------------------- #
+def _task_install_win() -> str:
+    exe = _task_target()
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    xml_path = STATE_DIR / "task.xml"
+    xml = f'''<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Description>WorkBuddy 签到助手 每日自动签到</Description></RegistrationInfo>
+  <Triggers><CalendarTrigger>
+    <StartBoundary>2026-01-01T{TASK_TIME}:00</StartBoundary>
+    <Enabled>true</Enabled>
+    <ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay>
+  </CalendarTrigger></Triggers>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <ExecutionTimeLimit>PT30M</ExecutionTimeLimit>
+    <Enabled>true</Enabled>
+  </Settings>
+  <Actions><Exec><Command>{html.escape(exe, quote=True)}</Command><Arguments>--task</Arguments></Exec></Actions>
+  <Principals><Principal id="Author"><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
+</Task>'''
+    xml_path.write_text(xml, encoding="utf-16")
+    proc = subprocess.run(["schtasks", "/Create", "/TN", TASK_NAME, "/XML",
+                           str(xml_path), "/F"], capture_output=True,
+                          text=True, errors="replace", creationflags=NO_WINDOW)
+    if proc.returncode != 0:
+        detail = (proc.stdout or proc.stderr or "").strip()
+        raise CheckinError(f"注册计划任务失败：{detail}",
+                           hint="请用普通用户权限重新打开本程序后再试。")
+    return f"已开启每天自动签到（{TASK_TIME}），错过时间会在开机后补跑。"
+
+
+def _task_uninstall_win() -> str:
+    subprocess.run(["schtasks", "/Delete", "/TN", TASK_NAME, "/F"],
+                   capture_output=True, text=True, errors="replace",
+                   creationflags=NO_WINDOW)
+    return "已关闭每天自动签到。"
+
+
+def _task_is_installed_win() -> bool:
+    try:
+        proc = subprocess.run(["schtasks", "/Query", "/TN", TASK_NAME],
+                              capture_output=True, text=True, errors="replace",
+                              creationflags=NO_WINDOW, timeout=10)
+        return proc.returncode == 0
+    except Exception:  # noqa: BLE001
+        return False
+
+
+# ---------------------------- macOS：launchd ---------------------------- #
+_PLIST_PATH = Path.home() / "Library" / "LaunchAgents" / "cn.workbuddy.checkin.plist"
+_PLIST_LABEL = "cn.workbuddy.checkin"
+
+
+def _plist_escape(text: str) -> str:
+    return (text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"))
+
+
+def _task_install_mac() -> str:
+    """用 launchd LaunchAgent 实现每天定时；不需要管理员权限，也不需要常驻。"""
+    _PLIST_PATH.parent.mkdir(parents=True, exist_ok=True)
+    hour, minute = TASK_TIME.split(":")
+    if FROZEN:
+        # .app 包内：走主程序 + --task（静默）
+        program_args = (f"<string>{_plist_escape(sys.executable)}</string>\n"
+                        f"        <string>--task</string>")
+    else:
+        program_args = (f"<string>{_plist_escape(sys.executable)}</string>\n"
+                        f"        <string>{_plist_escape(_task_target())}</string>\n"
+                        f"        <string>--task</string>")
+    plist = f'''<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>{_PLIST_LABEL}</string>
+    <key>ProgramArguments</key>
+    <array>
+        {program_args}
+    </array>
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Hour</key><integer>{int(hour)}</integer>
+        <key>Minute</key><integer>{int(minute)}</integer>
+    </dict>
+    <key>RunAtLoad</key><false/>
+    <key>StandardOutPath</key><string>{_plist_escape(str(LOG_DIR / "launchd.out"))}</string>
+    <key>StandardErrorPath</key><string>{_plist_escape(str(LOG_DIR / "launchd.err"))}</string>
+</dict>
+</plist>
+'''
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    _PLIST_PATH.write_text(plist, encoding="utf-8")
+    # 先卸载再加载，保证改了时间也能生效
+    subprocess.run(["launchctl", "unload", str(_PLIST_PATH)],
+                   capture_output=True, text=True)
+    proc = subprocess.run(["launchctl", "load", str(_PLIST_PATH)],
+                          capture_output=True, text=True)
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        raise CheckinError(f"注册自动签到失败：{detail}",
+                           hint="可在「系统设置 → 隐私与安全性」里允许终端控制，或重新打开程序再试。")
+    return f"已开启每天自动签到（{TASK_TIME}），错过时间会在开机后补跑。"
+
+
+def _task_uninstall_mac() -> str:
+    if _PLIST_PATH.is_file():
+        subprocess.run(["launchctl", "unload", str(_PLIST_PATH)],
+                       capture_output=True, text=True)
+        try:
+            _PLIST_PATH.unlink()
+        except OSError:
+            pass
+    return "已关闭每天自动签到。"
+
+
+def silent_run() -> None:
+    r = checkin(dry_run=False)
+    write_log("task_run", state=r.state, message=r.message, credits=r.credits)
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        payload = {"at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                   "state": r.state, "message": r.message, "credits": r.credits,
+                   "streak": r.streak, "total": r.total}
+        (STATE_DIR / "last.json").write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+# --------------------------------------------------------------------------- #
+# 界面
+# --------------------------------------------------------------------------- #
+def enable_dpi() -> None:
+    if IS_MAC:
+        return  # macOS 由系统统一处理 Retina，无需额外设置
+    try:
+        import ctypes
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:  # noqa: BLE001
+            ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def ui_font(size: int, weight: str = "") -> tuple:
+    """按系统挑中文字体：Windows 微软雅黑，macOS 苹方。"""
+    family = "PingFang SC" if IS_MAC else "Microsoft YaHei UI"
+    return (family, size, weight) if weight else (family, size)
+
+
+def round_rect(canvas: tk.Canvas, x0: int, y0: int, x1: int, y1: int,
+               radius: int = 12, **kw: Any) -> int:
+    kw.setdefault("outline", "")
+    pts = [
+        x0 + radius, y0, x1 - radius, y0,
+        x1, y0, x1, y0 + radius,
+        x1, y1 - radius, x1, y1,
+        x1 - radius, y1, x0 + radius, y1,
+        x0, y1, x0, y1 - radius,
+        x0, y0 + radius, x0, y0,
+    ]
+    return canvas.create_polygon(pts, smooth=True, splinesteps=6, **kw)
+
+
+class App:
+    def __init__(self) -> None:
+        self.root = tk.Tk()
+        self.root.title(APP_TITLE)
+        if not IS_MAC:
+            # macOS 的窗口图标由 .app 包内的 icns 提供，iconbitmap 在 mac 上不支持
+            try:
+                if ICON_FILE.is_file():
+                    self.root.iconbitmap(str(ICON_FILE))
+            except tk.TclError:
+                pass
+        self.root.resizable(False, False)
+        self.root.configure(bg=BG)
+        self.state = ST_CHECKING
+        self.data = Result()
+        self.busy = False
+        self.auto_on: bool | None = None
+        self.queue: queue.Queue = queue.Queue()
+        self.spin_item: int | None = None
+        self.spin_id: str | None = None
+
+        self.f_title = ui_font(18, "bold")
+        self.f_body = ui_font(11)
+        self.f_btn = ui_font(13, "bold")
+        self.f_small = ui_font(10)
+        self.f_stats = ui_font(12)
+        self.img_switch_on = tk.PhotoImage(file=str(_asset("switch_on.png")))
+        self.img_switch_off = tk.PhotoImage(file=str(_asset("switch_off.png")))
+        self.img_icon_ok = tk.PhotoImage(file=str(_asset("icon_ok.png")))
+        self.img_icon_warn = tk.PhotoImage(file=str(_asset("icon_warn.png")))
+
+        self.canvas = tk.Canvas(self.root, width=460, height=600, bg=BG,
+                                highlightthickness=0, bd=0)
+        self.canvas.pack()
+        self._center()
+
+        self._draw(ST_CHECKING, Result())
+        # 启动后：后台查计划任务 + 后台查今日状态（都不阻塞首屏）
+        threading.Thread(target=self._probe_task, daemon=True).start()
+        self._start_check(dry_run=True)
+        self.root.after(120, self._poll)
+
+    def _center(self) -> None:
+        try:
+            self.root.update_idletasks()
+            w, h = 460, 630
+            x = max(0, (self.root.winfo_screenwidth() - w) // 2)
+            y = max(0, (self.root.winfo_screenheight() - h) // 2 - 20)
+            self.root.geometry(f"{w}x{h}+{x}+{y}")
+        except tk.TclError:
+            pass
+
+    # -------------------------------------------------------------- 绘制
+    def _draw(self, state: str, data: Result) -> None:
+        if self.spin_id:
+            try:
+                self.root.after_cancel(self.spin_id)
+            except Exception:  # noqa: BLE001
+                pass
+            self.spin_id = None
+        self.spin_item = None
+        self.state, self.data = state, data
+        c = self.canvas
+        c.delete("all")
+
+        round_rect(c, 24, 8, 436, 420, 14, fill=SURFACE, outline=LINE, width=1)
+
+        if state == ST_CHECKING:
+            self._draw_checking(c)
+        elif state == ST_READY:
+            self._draw_icon(c, "wait")
+            self._draw_text(c, "今天还没签到",
+                            "不用打开 WorkBuddy，点一次按钮就能领取今天的积分。", data)
+            self._draw_button(c, "立即签到", primary=True, tag="primary")
+        elif state == ST_ALREADY:
+            self._draw_icon(c, "ok")
+            self._draw_text(c, "今日已签到" if data.at != "暂无活动" else "暂无签到活动",
+                            data.message, data)
+            self._draw_button(c, "重新查询", secondary=True, tag="recheck")
+        elif state == ST_CLAIMED:
+            self._draw_icon(c, "ok")
+            self._draw_text(c, "签到成功", data.message, data)
+            self._draw_button(c, "重新查询", secondary=True, tag="recheck")
+        elif state == ST_NOLOGIN:
+            self._draw_icon(c, "warn")
+            c.create_text(230, 140, text="还没检测到登录", font=self.f_title,
+                          fill=TEXT, anchor="n")
+            c.create_text(230, 176, text="本工具使用你已在电脑上登录的账号，不会保存密码。",
+                          font=self.f_body, fill=MUTED, anchor="n", width=340,
+                          justify="center")
+            round_rect(c, 56, 228, 404, 294, 8, fill=HINT_BG,
+                       outline=HINT_LINE, width=1)
+            c.create_text(70, 240, text=data.message, font=self.f_body,
+                          fill=HINT_TEXT, anchor="nw", width=320)
+            if data.hint:
+                c.create_text(70, 264, text="↳ " + data.hint, font=self.f_small,
+                              fill=HINT_TEXT, anchor="nw", width=320)
+            self._draw_button(c, "重新查询", primary=True, tag="recheck", top=320)
+        else:  # error
+            self._draw_icon(c, "warn")
+            c.create_text(230, 140, text="这次没签成", font=self.f_title,
+                          fill=TEXT, anchor="n")
+            c.create_text(230, 176, text=data.message, font=self.f_body,
+                          fill=MUTED, anchor="n", width=340, justify="center")
+            if data.hint:
+                c.create_text(230, 216, text="↳ " + data.hint, font=self.f_small,
+                              fill=WARN, anchor="n", width=340, justify="center")
+            self._draw_button(c, "重试", primary=True, tag="primary", top=280)
+
+        self._draw_foot()
+
+    def _draw_icon(self, c: tk.Canvas, kind: str) -> None:
+        if kind == "ok":
+            c.create_image(230, 88, image=self.img_icon_ok)
+        elif kind == "warn":
+            c.create_image(230, 88, image=self.img_icon_warn)
+        else:
+            color = PRIMARY
+            c.create_oval(202, 60, 258, 116, outline="#dbeafe", width=3)
+            c.create_arc(202, 60, 258, 116, start=0, extent=90, style="arc",
+                         outline=color, width=3)
+
+    def _draw_text(self, c: tk.Canvas, title: str, sub: str, data: Result) -> None:
+        c.create_text(230, 140, text=title, font=self.f_title, fill=TEXT, anchor="n")
+        c.create_text(230, 176, text=sub, font=self.f_body, fill=MUTED,
+                      anchor="n", width=340, justify="center")
+        if data.streak is not None or data.total is not None:
+            c.create_line(48, 228, 412, 228, fill=LINE)
+            parts = []
+            if data.streak is not None:
+                parts.append(f"连续 {data.streak} 天")
+            if data.total is not None:
+                parts.append(f"累计 {data.total} 积分")
+            c.create_text(230, 246, text="   |   ".join(parts), font=self.f_stats,
+                          fill=MUTED, anchor="n")
+
+    def _draw_button(self, c: tk.Canvas, label: str, *, primary: bool = False,
+                     secondary: bool = False, tag: str = "", top: int = 292) -> None:
+        if primary:
+            fill, fg, hover = PRIMARY, "#ffffff", PRIMARY_DARK
+        elif secondary:
+            fill, fg, hover = "#f4f4f5", "#3f3f46", "#e4e4e7"
+        else:
+            fill, fg, hover = "#e4e4e7", "#374151", "#d4d4d8"
+        rect = round_rect(c, 76, top, 384, top + 44, 10, fill=fill, outline="")
+        c.create_text(230, top + 22, text=label, font=self.f_btn,
+                      fill=fg, anchor="center", tags=(tag,) if tag else ())
+        if tag:
+            c.tag_bind(tag, "<Enter>",
+                       lambda _e, r=rect, h=hover: c.itemconfig(r, fill=h))
+            c.tag_bind(tag, "<Leave>",
+                       lambda _e, r=rect, n=fill: c.itemconfig(r, fill=n))
+            c.tag_bind(tag, "<Button-1>", lambda _e, t=tag: self._on_action(t))
+
+    def _draw_link(self, c: tk.Canvas, label: str, tag: str) -> None:
+        item = c.create_text(230, 360, text=label, font=self.f_body,
+                             fill=PRIMARY, anchor="n", tags=(tag,))
+        c.tag_bind(item, "<Enter>", lambda _e: c.itemconfig(item, fill=PRIMARY_DARK))
+        c.tag_bind(item, "<Leave>", lambda _e: c.itemconfig(item, fill=PRIMARY))
+        c.tag_bind(item, "<Button-1>", lambda _e: self._on_action(tag))
+
+    def _draw_checking(self, c: tk.Canvas) -> None:
+        c.create_oval(202, 60, 258, 116, outline="#dbeafe", width=5)
+        self.spin_item = c.create_arc(202, 60, 258, 116, start=0, extent=80,
+                                      style="arc", outline=PRIMARY, width=5)
+        c.create_text(230, 140, text="正在查询今日状态…", font=self.f_title,
+                      fill=TEXT, anchor="n")
+        c.create_text(230, 176, text="打开后自动查询一次，通常一两秒。",
+                      font=self.f_body, fill=MUTED, anchor="n", width=340,
+                      justify="center")
+        c.create_text(230, 320, text="请稍候…", font=self.f_btn,
+                      fill="#a1a1aa", anchor="center")
+        self._spin(0)
+
+    def _spin(self, angle: int) -> None:
+        if self.state != ST_CHECKING or self.spin_item is None:
+            return
+        try:
+            self.canvas.itemconfig(self.spin_item, start=angle)
+        except tk.TclError:
+            return
+        self.spin_id = self.root.after(80, lambda: self._spin((angle + 30) % 360))
+
+    def _draw_foot(self) -> None:
+        c = self.canvas
+        notes = (
+            "不用打开 WorkBuddy 客户端，签到在后台几秒内完成",
+            "不会保存账号密码，登录态过期时打开一次客户端即可",
+            "多点几次也不会重复领取，已签到会自动跳过",
+        )
+        for i, text in enumerate(notes):
+            c.create_text(24, 454 + i * 20, text="• " + text, font=self.f_small,
+                          fill=MUTED, anchor="nw")
+        c.create_line(24, 516, 436, 516, fill=LINE)
+        c.create_text(24, 526, text="每天自动签到", font=self.f_body,
+                      fill=TEXT, anchor="nw")
+        c.create_text(24, 544, text=f"每天 {TASK_TIME} 静默运行，不用守着电脑",
+                      font=self.f_small, fill=MUTED, anchor="nw")
+        on = bool(self.auto_on)
+        c.create_image(410, 537,
+                       image=self.img_switch_on if on else self.img_switch_off,
+                       tags=("switch",))
+        c.tag_bind("switch", "<Button-1>", lambda _e: self._on_toggle())
+        c.create_text(24, 564, text=f"版本 {VERSION}", font=self.f_small,
+                      fill=MUTED, anchor="nw")
+        c.create_text(436, 564, text="WorkBuddy 国内版", font=self.f_small,
+                      fill=MUTED, anchor="ne")
+
+    # -------------------------------------------------------------- 交互
+    def _on_action(self, tag: str) -> None:
+        if self.busy:
+            return
+        if tag == "recheck":
+            self._start_check(dry_run=True)
+        else:  # primary：没签就领，失败就重试
+            self._start_check(dry_run=False)
+
+    def _start_check(self, dry_run: bool) -> None:
+        if self.busy:
+            return
+        self.busy = True
+        self._draw(ST_CHECKING, Result())
+
+        def worker() -> None:
+            result = checkin(dry_run=dry_run)
+            self.queue.put(("result", result))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _probe_task(self) -> None:
+        self.queue.put(("task", task_is_installed()))
+
+    def _on_toggle(self) -> None:
+        if self.busy or self.auto_on is None:
+            return
+        target = not self.auto_on
+        self.busy = True
+
+        def worker() -> None:
+            try:
+                msg = task_install() if target else task_uninstall()
+                ok = True
+            except CheckinError as exc:
+                msg, ok = str(exc), False
+            self.queue.put(("taskdone", (ok, msg, target)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _poll(self) -> None:
+        while True:
+            try:
+                kind, payload = self.queue.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                if kind == "result":
+                    self.busy = False
+                    result: Result = payload
+                    write_log("gui_check", state=result.state, message=result.message)
+                    self._draw(result.state, result)
+                elif kind == "task":
+                    self.auto_on = bool(payload)
+                    self._draw(self.state, self.data)
+                elif kind == "taskdone":
+                    self.busy = False
+                    ok, msg, target = payload
+                    self.auto_on = target if ok else self.auto_on
+                    self._draw(self.state, self.data)
+                    if ok:
+                        messagebox.showinfo("自动签到", msg, parent=self.root)
+                    else:
+                        messagebox.showerror("设置失败", msg, parent=self.root)
+            except Exception as exc:  # noqa: BLE001
+                write_log("gui_error", message=repr(exc))
+        self.root.after(120, self._poll)
+
+
+# --------------------------------------------------------------------------- #
+# 入口
+# --------------------------------------------------------------------------- #
+def diagnose() -> None:
+    """打印本机环境诊断，方便同学把结果发回来定位问题。不联网、不签到。"""
+    print(f"WorkBuddy 签到助手 v{VERSION} · 诊断信息")
+    print(f"系统：{sys.platform}（{'Windows' if IS_WIN else 'macOS' if IS_MAC else '其他'}）")
+    print(f"Python：{sys.version.split()[0]}")
+    print(f"打包运行：{'是' if FROZEN else '否（源码模式）'}")
+    print(f"资源目录：{RES_DIR}")
+    print(f"解密器：{HELPER_JS}（{'存在' if HELPER_JS.is_file() else '缺失'}）")
+    print(f"运行时数据：{RUNTIME_DIR}")
+    print("\n登录态候选位置：")
+    for path in auth_candidates():
+        print(f"  {'✓' if path.is_file() else '·'} {path}")
+    print("\n客户端程序（可执行运行时）：")
+    runtimes = find_runtimes()
+    if not runtimes:
+        print("  （没有找到；可设环境变量 WORKBUDDY_EXE 指向客户端可执行文件）")
+    for path in runtimes:
+        print(f"  {path}")
+    print("\n签到状态：", end="")
+    r = checkin(dry_run=True)
+    print(f"{r.at} · {r.message}")
+    if r.hint:
+        print("建议：", r.hint)
+
+
+def main() -> None:
+    enable_dpi()
+    args = sys.argv[1:]
+    if "--task" in args:
+        silent_run()
+        return
+    if "--diagnose" in args:
+        diagnose()
+        return
+    if "--dry" in args:
+        r = checkin(dry_run=True)
+        print(f"{r.at}：{r.message}")
+        return
+    app = App()
+    if "--smoke" in args:
+        app.root.after(1500, app.root.destroy)
+    app.root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

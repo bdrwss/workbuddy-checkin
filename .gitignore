@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+*.spec
+
+# PyInstaller 产物
+build/
+dist/
+
+# 本地分发包（由 CI 产出，不入库）
+分发包/
+
+# 运行时文件（旧版会在程序目录生成）
+logs/
+state/
+
+# 设计工作台临时文件
+design/page-settings.json
+design/real-ui*.png
+design/icon-*.png
+
+# 系统
+.DS_Store
+Thumbs.db
