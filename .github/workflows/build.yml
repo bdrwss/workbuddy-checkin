@@ -1,4 +1,4 @@
-name: Build WorkBuddy Checkin
+﻿name: Build WorkBuddy Checkin
 
 on:
   push:
@@ -30,6 +30,8 @@ jobs:
           pip install pyinstaller
 
       - name: 单元测试（refreshToken 跨平台方案）
+        env:
+          PYTHONIOENCODING: utf-8
         run: python test_refresh.py
 
       - name: 生成应用图标（icns）
@@ -112,6 +114,8 @@ jobs:
           pip install pyinstaller
 
       - name: 单元测试（refreshToken 跨平台方案）
+        env:
+          PYTHONIOENCODING: utf-8
         run: python test_refresh.py
 
       - name: 打包 EXE

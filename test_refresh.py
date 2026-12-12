@@ -9,6 +9,13 @@ import json
 import sys
 from pathlib import Path
 
+# Windows CI 默认 cp1252，打印中文与 ✅ 会抛 UnicodeEncodeError
+for stream in (sys.stdout, sys.stderr):
+    try:
+        stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
 sys.path.insert(0, str(Path(__file__).parent))
 
 import app
