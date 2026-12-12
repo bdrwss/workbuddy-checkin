@@ -98,6 +98,30 @@ app._REFRESH_CACHE_FILE.unlink(missing_ok=True)
 check("无 refreshToken 返回 None",
       app._refresh_token_from_info({"auth": {}, "account": {}}, {}) is None)
 
+# 6. 跨平台：模拟 Mac（无客户端、无登录态），仅靠缓存建立会话
+app._remember_refresh_token({"account": {"uid": "u-mac"}}, "RT-CACHE-ONLY")
+original_runtimes = app.find_runtimes
+original_auth = app.auth_file
+original_is_mac = app.IS_MAC
+try:
+    app.find_runtimes = lambda: []
+    app.auth_file = lambda: None
+    app.IS_MAC = True
+    with mock.patch("urllib.request.urlopen", fake_urlopen):
+        session = app._session_from_cache()
+    check("Mac 场景：仅靠缓存建立会话",
+          session is not None and session.token == "NEW-AT-999",
+          str(session))
+    check("Mac 场景：domain 正确", session is not None and session.domain == "www.workbuddy.cn")
+finally:
+    app.find_runtimes = original_runtimes
+    app.auth_file = original_auth
+    app.IS_MAC = original_is_mac
+
+# 7. 缓存为空时 Mac 场景应返回 None
+app._REFRESH_CACHE_FILE.unlink(missing_ok=True)
+check("无缓存时 Mac 场景返回 None", app._session_from_cache() is None)
+
 print()
 if failures:
     print(f"❌ {len(failures)} 项失败：{failures}")

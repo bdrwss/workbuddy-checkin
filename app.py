@@ -624,11 +624,139 @@ def _remember_refresh_token(info: dict, refresh_token: str) -> None:
         pass
 
 
+def export_credential(path: Path) -> str:
+    """把当前可用的凭据（refreshToken 等）导出成一个文件，便于换机器使用。
+
+    只导出续期所需的 refreshToken / uid / domain，不含 accessToken，
+    也不含任何客户端原始密文。文件权限设为仅本人可读。
+    """
+    # 先尝试从客户端登录态读一次，补全 uid / domain 并把 refreshToken 解密进缓存
+    auth_path = auth_file()
+    info: dict = {}
+    if auth_path is not None:
+        try:
+            with open(auth_path, "r", encoding="utf-8") as handle:
+                info = json.load(handle)
+        except (OSError, ValueError):
+            info = {}
+
+    auth = info.get("auth") or {}
+    account = info.get("account") or {}
+    uid = str(account.get("uid") or "")
+    domain = str(auth.get("domain") or "www.workbuddy.cn")
+
+    if auth:
+        rt_field = auth.get("refreshToken") or auth.get("refresh_token")
+        rt = _plain(rt_field)
+        if rt:
+            _remember_refresh_token(info, rt)
+        elif isinstance(rt_field, dict):
+            # 加密信封：借客户端运行时解开（Windows 可行）
+            for runtime in find_runtimes():
+                try:
+                    reply = _run_helper(runtime, {"operation": "decrypt", "value": rt_field})
+                    rt = str(reply.get("accessToken") or "")
+                    if rt:
+                        _remember_refresh_token(info, rt)
+                        break
+                except CheckinError:
+                    continue
+
+    data = _load_refresh_cache()
+    if not data.get("refresh_token"):
+        raise CheckinError("没有可导出的凭据",
+                           hint="请先在装有 WorkBuddy 并已登录的电脑上运行本工具一次。")
+
+    payload = {
+        "type": "workbuddy-checkin-credential",
+        "version": 1,
+        "refresh_token": data["refresh_token"],
+        "uid": data.get("uid") or uid,
+        "domain": data.get("domain") or domain,
+        "exported_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "note": "仅用于本人在自己账号上签到，请勿分享。有效期与客户端登录态一致。",
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+    return str(path)
+
+
+def import_credential(path: Path) -> str:
+    """导入导出的凭据文件，写入本机缓存，之后即可直接签到。"""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise CheckinError(f"凭据文件读取失败：{exc}",
+                           hint="确认选择的是本工具导出的 .json 文件。") from exc
+    if not isinstance(data, dict) or data.get("type") != "workbuddy-checkin-credential":
+        raise CheckinError("这不是本工具导出的凭据文件",
+                           hint="请选择在 Windows 上用「导出凭据」生成的文件。")
+    refresh = _plain(data.get("refresh_token"))
+    if not refresh:
+        raise CheckinError("凭据文件里没有有效的 refreshToken", hint="请重新导出。")
+
+    domain = str(data.get("domain") or "www.workbuddy.cn")
+    if domain not in _ALLOWED_HOSTS:
+        domain = "www.workbuddy.cn"
+
+    # 先验证能不能用，避免导入一份过期凭据还显示成功
+    session = Session(token="", uid=str(data.get("uid") or ""), domain=domain, expires="")
+    _REFRESH_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    _REFRESH_CACHE_FILE.write_text(json.dumps({
+        "refresh_token": refresh,
+        "uid": session.uid,
+        "domain": domain,
+        "at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    }, ensure_ascii=False), encoding="utf-8")
+    try:
+        os.chmod(_REFRESH_CACHE_FILE, 0o600)
+    except OSError:
+        pass
+
+    token = _refresh_with_cached(session)
+    if not token:
+        try:
+            _REFRESH_CACHE_FILE.unlink()
+        except OSError:
+            pass
+        raise CheckinError("凭据已失效",
+                           hint="这份凭据可能已过期，请在 Windows 上重新登录后导出新的。")
+    return "凭据导入成功，现在可以直接签到了。"
+
+
+def _session_from_cache() -> Session | None:
+    """完全依赖缓存的 refreshToken 建立会话（不需要客户端、不需要解密）。
+
+    这是跨平台兜底：在任一台机器上成功解密过一次后，refreshToken 被缓存在
+    临时目录；之后即便换到解不开信封的环境（例如 macOS），也能靠它续期签到。
+    """
+    cached = _load_refresh_cache()
+    refresh = cached.get("refresh_token", "")
+    if not refresh:
+        return None
+    domain = cached.get("domain") or "www.workbuddy.cn"
+    if domain not in _ALLOWED_HOSTS:
+        domain = "www.workbuddy.cn"
+    session = Session(token="", uid=cached.get("uid", ""), domain=domain, expires="")
+    token = _refresh_with_cached(session)
+    if not token:
+        return None
+    session.token = token
+    return session
+
+
 def read_session() -> Session:
     auth_path = auth_file()
     if auth_path is None:
+        # 跨平台兜底：没有可读的客户端登录态，但之前缓存过 refreshToken 时直接续期
+        session = _session_from_cache()
+        if session is not None:
+            return session
         hint = "请先打开一次 WorkBuddy 并登录，之后本工具就能一直用这份登录态签到。"
-        # 扫描到了疑似文件但格式不同 → 给更具体的提示，方便反馈
         others = [p for p in _discover_auth_files() if p.is_file()]
         if others:
             hint = ("找到了疑似登录文件但无法识别：" + str(others[0].name)
@@ -649,11 +777,12 @@ def read_session() -> Session:
     token = ""
     if isinstance(field, str) and field.strip():
         token = field.strip()
+        # 明文场景也顺手缓存 refreshToken，供 401 时刷新
+        rt = _plain(auth.get("refreshToken")) or _plain(auth.get("refresh_token"))
+        if rt:
+            _remember_refresh_token(info, rt)
     elif isinstance(field, dict):
         runtimes = find_runtimes()
-        if not runtimes:
-            raise CheckinError("找不到 WorkBuddy 客户端程序",
-                               hint="确认客户端安装完整；装在非常规位置时，可设 WORKBUDDY_EXE 指向 WorkBuddy-app.exe。")
         first_error = ""
         for runtime in runtimes:
             reply: dict = {}
@@ -662,6 +791,21 @@ def read_session() -> Session:
                 if reply.get("ok"):
                     token = str(reply.get("accessToken") or "")
                     if token:
+                        # 顺带解开 refreshToken 并缓存：两者共用同一把密钥（keyId 相同），
+                        # 解开的 refreshToken 之后可用于 /v2/plugin/auth/token/refresh 续期，
+                        # 让工具在 accessToken 过期后仍能自愈。
+                        rt_field = auth.get("refreshToken") or auth.get("refresh_token")
+                        if isinstance(rt_field, dict):
+                            try:
+                                rt_reply = _run_helper(
+                                    runtime, {"operation": "decrypt", "value": rt_field})
+                                rt = str(rt_reply.get("accessToken") or "")
+                                if rt:
+                                    _remember_refresh_token(info, rt)
+                            except CheckinError:
+                                pass
+                        elif _plain(rt_field):
+                            _remember_refresh_token(info, _plain(rt_field))
                         break
             except CheckinError as exc:
                 if not first_error:
@@ -670,22 +814,29 @@ def read_session() -> Session:
             if reason and not first_error:
                 first_error = reason
 
-        # 解密失败时走 refresh_token 兜底（见 refresh_access_token 说明）。
-        # macOS 上 Electron 原生绑定不存在，这条路是唯一可行的方案。
+        # 解密失败时走 refresh_token 兜底（见 _refresh_token_from_info 说明）。
         if not token:
             refresh = _refresh_token_from_info(info, auth)
             if refresh:
                 token, new_refresh = refresh
                 _remember_refresh_token(info, new_refresh)
             else:
-                hints = {
-                    "RUNTIME_UNAVAILABLE": "当前系统上客户端不提供解密接口；若已登录，可尝试更新本工具。",
-                    "KEY_MISMATCH": "登录态与客户端版本不匹配，打开一次 WorkBuddy 重新写入登录态。",
-                    "DECRYPT_FAILED": "登录态已损坏，在客户端里退出登录再登录一次。",
-                    "UNSUPPORTED_ENVELOPE": "客户端更换了加密格式，需要更新本工具。",
-                }
-                raise CheckinError(first_error or "凭据解密失败",
-                                   hint=hints.get(first_error, "打开一次 WorkBuddy 确认能正常登录。"))
+                hint = "打开一次 WorkBuddy 确认能正常登录。"
+                if IS_MAC:
+                    hint = ("macOS 上无法借客户端运行时解密凭据（客户端未提供该能力）。"
+                            "请先用 Windows 电脑登录一次本工具，或在 Windows 上使用。")
+                elif not runtimes:
+                    hint = ("找不到 WorkBuddy 客户端程序。确认安装完整，"
+                            "或设置环境变量 WORKBUDDY_EXE 指向客户端可执行文件。")
+                raise CheckinError(first_error or "凭据解密失败", hint=hint)
+    elif auth.get("refreshToken") or auth.get("refresh_token"):
+        # accessToken 缺失但存在 refreshToken（可能是加密的），交给兜底刷新
+        refresh = _refresh_token_from_info(info, auth)
+        if refresh:
+            token, new_refresh = refresh
+            _remember_refresh_token(info, new_refresh)
+        else:
+            raise CheckinError("WorkBuddy 处于未登录状态", hint="打开一次 WorkBuddy 完成登录。")
     else:
         raise CheckinError("登录态格式无法识别", hint="请打开一次 WorkBuddy 重新登录。")
 
@@ -693,9 +844,16 @@ def read_session() -> Session:
     exp = auth.get("expiresAt")
     if isinstance(exp, (int, float)) and exp > 0:
         expires = datetime.fromtimestamp(exp / 1000).strftime("%Y-%m-%d %H:%M")
+        # accessToken 过期时先试 refreshToken 续期，续不上再报错
         if exp / 1000 < time.time():
-            raise CheckinError("WorkBuddy 登录态已过期",
-                               hint="打开一次 WorkBuddy（保持登录）即可自动续期，再回来重试。")
+            renewed = _refresh_with_cached(Session(token=token, uid=str(account.get("uid") or ""),
+                                                   domain=str(auth.get("domain")
+                                                              or "www.workbuddy.cn"),
+                                                   expires=expires))
+            if not renewed:
+                raise CheckinError("WorkBuddy 登录态已过期",
+                                   hint="打开一次 WorkBuddy（保持登录）即可自动续期，再回来重试。")
+            token = renewed
     return Session(token=token, uid=str(account.get("uid") or ""),
                    domain=str(auth.get("domain") or "www.workbuddy.cn"), expires=expires)
 
@@ -1090,7 +1248,7 @@ class App:
         self.img_icon_ok = tk.PhotoImage(file=str(_asset("icon_ok.png")))
         self.img_icon_warn = tk.PhotoImage(file=str(_asset("icon_warn.png")))
 
-        self.canvas = tk.Canvas(self.root, width=460, height=600, bg=BG,
+        self.canvas = tk.Canvas(self.root, width=460, height=618, bg=BG,
                                 highlightthickness=0, bd=0)
         self.canvas.pack()
         self._center()
@@ -1104,7 +1262,7 @@ class App:
     def _center(self) -> None:
         try:
             self.root.update_idletasks()
-            w, h = 460, 630
+            w, h = 460, 648
             x = max(0, (self.root.winfo_screenwidth() - w) // 2)
             y = max(0, (self.root.winfo_screenheight() - h) // 2 - 20)
             self.root.geometry(f"{w}x{h}+{x}+{y}")
@@ -1262,10 +1420,78 @@ class App:
                        image=self.img_switch_on if on else self.img_switch_off,
                        tags=("switch",))
         c.tag_bind("switch", "<Button-1>", lambda _e: self._on_toggle())
-        c.create_text(24, 564, text=f"版本 {VERSION}", font=self.f_small,
+        c.create_text(24, 562, text=f"版本 {VERSION}", font=self.f_small,
                       fill=MUTED, anchor="nw")
-        c.create_text(436, 564, text="WorkBuddy 国内版", font=self.f_small,
+
+        # 换电脑用：导出 / 导入凭据（放在最底一行，低调不打扰）
+        c.create_text(24, 582, text="换电脑？导出凭据  ·  导入凭据",
+                      font=self.f_small, fill=PRIMARY, anchor="nw",
+                      tags=("transfer",))
+        c.tag_bind("transfer", "<Button-1>", lambda _e: self._on_transfer_menu())
+        c.create_text(436, 582, text="WorkBuddy 国内版", font=self.f_small,
                       fill=MUTED, anchor="ne")
+
+    def _on_transfer_menu(self) -> None:
+        """底部链接点开后选择导出或导入。"""
+        win = tk.Toplevel(self.root)
+        win.title("换电脑使用")
+        win.configure(bg=BG)
+        win.resizable(False, False)
+        win.transient(self.root)
+        try:
+            x = self.root.winfo_rootx() + 60
+            y = self.root.winfo_rooty() + 120
+            win.geometry(f"340x210+{x}+{y}")
+        except tk.TclError:
+            pass
+        tk.Label(win, text="换一台电脑继续签到", bg=BG, fg=TEXT,
+                 font=self.f_title, anchor="w").pack(fill="x", padx=20, pady=(18, 6))
+        tk.Label(win, text="在已登录的电脑上「导出凭据」，把文件拷到这台电脑「导入」，\n"
+                           "之后就能直接签到，不用重新登录。",
+                 bg=BG, fg=MUTED, font=self.f_body, anchor="w", justify="left",
+                 wraplength=300).pack(fill="x", padx=20, pady=(0, 14))
+
+        def do_export() -> None:
+            win.destroy()
+            try:
+                target = Path.home() / "Desktop" / "workbuddy-credential.json"
+                saved = export_credential(target)
+                messagebox.showinfo(
+                    "导出成功",
+                    f"凭据已保存到：\n{saved}\n\n"
+                    "把这个文件拷到另一台电脑，用「导入凭据」即可。\n"
+                    "文件只含续期用的凭据，不含账号密码，但请勿外传。",
+                    parent=self.root)
+            except CheckinError as exc:
+                messagebox.showerror("导出失败", f"{exc}\n\n{exc.hint}",
+                                     parent=self.root)
+
+        def do_import() -> None:
+            win.destroy()
+            from tkinter import filedialog
+            chosen = filedialog.askopenfilename(
+                title="选择导出的凭据文件",
+                filetypes=[("凭据文件", "*.json"), ("所有文件", "*.*")],
+                parent=self.root)
+            if not chosen:
+                return
+            try:
+                msg = import_credential(Path(chosen))
+                messagebox.showinfo("导入成功", msg, parent=self.root)
+                self._start_check(dry_run=True)
+            except CheckinError as exc:
+                messagebox.showerror("导入失败", f"{exc}\n\n{exc.hint}",
+                                     parent=self.root)
+
+        for text, cmd, primary in (("导出凭据（在本机）", do_export, True),
+                                   ("导入凭据（从别的电脑）", do_import, False)):
+            btn = tk.Button(win, text=text, command=cmd, relief="flat", bd=0,
+                            font=self.f_btn, cursor="hand2",
+                            bg=PRIMARY if primary else "#e4e4e7",
+                            fg="#ffffff" if primary else "#374151",
+                            activebackground=PRIMARY_DARK if primary else "#d4d4d8",
+                            activeforeground="#ffffff" if primary else "#374151")
+            btn.pack(fill="x", padx=20, pady=(0, 8), ipady=6)
 
     # -------------------------------------------------------------- 交互
     def _on_action(self, tag: str) -> None:
@@ -1398,6 +1624,33 @@ def diagnose() -> None:
     for path in runtimes:
         print(f"  {path}")
 
+    print("\n=== 凭据形态 ===")
+    auth_path = auth_file()
+    if auth_path is None:
+        print("  （没有可读的登录态文件）")
+    else:
+        try:
+            with open(auth_path, "r", encoding="utf-8") as handle:
+                info = json.load(handle)
+            auth = info.get("auth") or {}
+            field = auth.get("accessToken")
+            if isinstance(field, str) and field.strip():
+                print("  accessToken：明文 ✅")
+            elif isinstance(field, dict):
+                print("  accessToken：加密信封（需要客户端运行时解密）")
+            else:
+                print("  accessToken：缺失")
+            has_rt = bool(_plain(auth.get("refreshToken")) or _plain(auth.get("refresh_token")))
+            cached = _load_refresh_cache().get("refresh_token")
+            if has_rt:
+                print("  refreshToken：明文 ✅（可用它换取新 token，不依赖客户端运行时）")
+            elif cached:
+                print("  refreshToken：无明文，但有上次刷新的缓存 ✅")
+            else:
+                print("  refreshToken：缺失 ⚠️（无法走兜底刷新）")
+        except (OSError, ValueError) as exc:
+            print(f"  读取失败：{exc}")
+
     print("\n=== 签到状态 ===")
     r = checkin(dry_run=True)
     print(f"{r.at} · {r.message}")
@@ -1418,6 +1671,35 @@ def main() -> None:
         _setup_console()
         r = checkin(dry_run=True)
         print(f"{r.at}：{r.message}")
+        return
+    if "--export" in args:
+        _setup_console()
+        target = Path.home() / "Desktop" / "workbuddy-credential.json"
+        idx = args.index("--export")
+        if idx + 1 < len(args) and not args[idx + 1].startswith("-"):
+            target = Path(args[idx + 1]).expanduser()
+        try:
+            print("已导出：" + export_credential(target))
+            print("把这个文件拷到另一台电脑，用 --import 导入即可。")
+        except CheckinError as exc:
+            print(f"导出失败：{exc}")
+            if exc.hint:
+                print("建议：" + exc.hint)
+            sys.exit(1)
+        return
+    if "--import" in args:
+        _setup_console()
+        idx = args.index("--import")
+        if idx + 1 >= len(args):
+            print("用法：--import <凭据文件路径>")
+            sys.exit(2)
+        try:
+            print(import_credential(Path(args[idx + 1]).expanduser()))
+        except CheckinError as exc:
+            print(f"导入失败：{exc}")
+            if exc.hint:
+                print("建议：" + exc.hint)
+            sys.exit(1)
         return
     app = App()
     if "--smoke" in args:

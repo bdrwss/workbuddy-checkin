@@ -1,87 +1,68 @@
 # WorkBuddy 签到助手 · macOS 使用说明
 
-> ⚠️ **Mac 版正在适配中。**
-> 程序能正常打开，也会**自动扫描**你电脑上的 WorkBuddy 数据目录。如果仍提示「本机没有找到 WorkBuddy 登录态」，
-> 请按下面「把诊断结果发给我」操作，我据此完成适配。
-
 一个只管 WorkBuddy 签到的小工具，**不用打开 WorkBuddy 客户端**就能领取每天积分。
 
-## 安装
-
-1. 下载 `WorkBuddyCheckin-macOS.zip`，双击解压。
-2. 把解压出来的 `WorkBuddyCheckin.app` 拖到「应用程序」文件夹。
-3. **首次打开**：在 app 上**右键 → 打开**，弹窗里再点「打开」。
-   （个人打包、没有苹果开发者签名，直接双击会被系统拦下，这一步只需要做一次。）
-
-## 使用前
-
-请先打开一次 WorkBuddy 并完成登录，然后**退出 WorkBuddy**（避免文件被占用）。
-
-## 使用
-
-1. 打开后会自动查询今天的签到状态。
-2. 显示「今天还没签到」就点「立即签到」；显示「今日已签到」就不用管了。
-3. 想每天自动签到，把窗口底部「每天自动签到」的开关打开。
+> 💡 **Mac 版需要先做一次「凭据导入」**
+> 因为 macOS 版 WorkBuddy 的登录态加密方式无法在本地解开，需要先在一台 **Windows 电脑**上导出一次凭据。
+> 只需做一次，之后 Mac 上就能一直用。
 
 ---
 
-## 把诊断结果发给我（签到失败时）
+## 第一步：在 Windows 上导出凭据（只做一次）
 
-程序会自动扫描，**不需要你手动找文件**。只要跑一条命令，把输出复制发我。
+1. 在一台装了 WorkBuddy 并**已登录**的 Windows 电脑上，打开本工具
+2. 点窗口底部的「**换电脑？导出凭据**」
+3. 选择「**导出凭据（在本机）**」
+4. 桌面会生成一个文件：**`workbuddy-credential.json`**
+5. 把这个文件拷到 U 盘 / 微信 / 邮件，传到 Mac 上
 
-打开「终端」（Command + 空格 → 输入「终端」→ 回车），粘贴这一行：
+> 这个文件**只含续期凭据，不含账号密码**，但拿到它就能以你的身份签到，请勿外传。
 
-```bash
-/Applications/WorkBuddyCheckin.app/Contents/MacOS/WorkBuddyCheckin --diagnose
-```
+## 第二步：在 Mac 上导入
 
-### 如果提示「No such file or directory」
+1. 下载 `WorkBuddyCheckin-macOS.zip`，双击解压
+2. 把 `WorkBuddyCheckin.app` 拖进「应用程序」文件夹
+3. **首次打开**：在 app 上**右键 → 打开** → 弹窗里再点「打开」
+   （个人打包没有苹果签名，直接双击会被拦，这一步只需做一次）
+4. 点窗口底部的「**换电脑？导出凭据**」
+5. 选择「**导入凭据（从别的电脑）**」
+6. 选中刚才拷过来的 `workbuddy-credential.json`
+7. 提示「凭据导入成功」后，点「重新查询」即可看到今日签到状态
 
-说明 app 不在「应用程序」里。先找一下它在哪：
+---
 
-```bash
-find /Applications ~/Applications ~/Desktop -maxdepth 2 -name "WorkBuddyCheckin.app" 2>/dev/null
-```
+## 日常使用
 
-把显示出来的路径后面接上 `/Contents/MacOS/WorkBuddyCheckin --diagnose`，再跑一次。
+1. 打开后自动查询今天的签到状态
+2. 显示「今天还没签到」就点「**立即签到**」；显示「今日已签到」就不用管了
+3. 想每天自动签到，把窗口底部「每天自动签到」的开关打开
 
-### 输出大概长这样
-
-**只包含路径和文件名，不含密码或令牌**：
-
-```
-=== 登录态探测 ===
-已知候选位置：
-  [已找到] /Users/xxx/Library/Application Support/WorkBuddy/Data/Public/auth/workbuddy-desktop.info
-模糊搜索结果：
-  [命中] /Users/xxx/Library/Application Support/.../workbuddy-desktop.info  (11903 字节)
-
-=== 客户端数据目录内容 ===
-/Users/xxx/Library/Application Support/CodeBuddyExtension/
-    Data/Public/auth/workbuddy-desktop.info  (11903 字节)
-/Users/xxx/Library/Application Support/WorkBuddy/
-    （空目录，或没有读取权限）
-/Users/xxx/Library/Application Support/com.tencent.workbuddy.mac/
-    ...
-
-=== 客户端程序 ===
-  /Applications/WorkBuddy.app/Contents/MacOS/Electron
-
-=== 签到状态 ===
-需要处理 · 本机没有找到 WorkBuddy 登录态
-```
-
-**把「登录态探测」「客户端数据目录内容」「客户端程序」三段完整复制发我即可。**
+重复点、重复打开都不会重复领积分。
 
 ---
 
 ## 常见问题
 
-- **提示「无法打开，因为无法验证开发者」**：在 app 上右键 → 打开 → 再点「打开」。只做一次。
-- **显示「还没检测到登录」**：确认 WorkBuddy 已登录过，然后点「重新查询」。
-- **显示「这次没签成」**：检查网络，或过几分钟点「重试」。
-- **想彻底卸载**：关掉自动签到开关，把 app 拖到废纸篓即可，不留后台程序。
+**Q：我没有 Windows 电脑怎么办？**
+A：借用一次即可（同学、公司、网吧都行）。只要在那台电脑上装 WorkBuddy 登录一次、运行本工具导出，拿到 json 文件就行，之后就不需要了。
+
+**Q：导入时提示「凭据已失效」？**
+A：这份凭据过期了。回到 Windows 上重新打开 WorkBuddy 登录一次，再导出新的文件。
+
+**Q：能用多久？**
+A：与客户端登录态一致，通常一个月以上。过期后重新导出一次即可。
+
+**Q：提示「无法打开，因为无法验证开发者」？**
+A：在 app 上右键 → 打开 → 再点「打开」。只做一次。
+
+**Q：想彻底卸载？**
+A：关掉自动签到开关，把 app 拖到废纸篓即可。
+
+**Q：导出/导入的文件安全吗？**
+A：只含 refreshToken（续期用），不含密码、不含 accessToken。文件权限仅本人可读。但请勿分享给他人。
+
+---
 
 ## 说明
 
-本工具只读取你电脑上已登录的 WorkBuddy 登录态来签到，**不保存账号密码、不上传任何数据**。仅供自己在本人账号上使用。
+本工具只读取你已登录的 WorkBuddy 凭据来签到，**不保存账号密码、不上传任何数据**。仅供自己在本人账号上使用。
